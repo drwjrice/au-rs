@@ -8,5 +8,6 @@ pub mod error;
 pub mod handler;
 pub mod magic;
 pub mod record_handler;
+pub mod streaming;
 pub mod string_intern;
 pub mod writer;

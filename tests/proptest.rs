@@ -291,6 +291,30 @@ fn push_varint(out: &mut Vec<u8>, mut v: u64) {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
+    #[test]
+    fn incremental_random_partitions(
+        records in prop::collection::vec(arb_au_value(), 1..8),
+        sizes in prop::collection::vec(1usize..97, 1..32),
+    ) {
+        use au::streaming::{DecodeStatus, RecordKind, StreamDecoder};
+        let bytes = encode_records(&records);
+        let mut decoder = StreamDecoder::new(bytes.len().max(1)).unwrap();
+        let mut handler = StringCollectingJsonHandler::new();
+        let mut values = Vec::new();
+        let mut offset = 0;
+        for size in sizes.into_iter().cycle() {
+            let end = (offset + size).min(bytes.len());
+            prop_assert_eq!(decoder.feed(&bytes[offset..end]).unwrap(), end - offset);
+            while let DecodeStatus::Record(kind) = decoder.next_record(&mut handler).unwrap() {
+                if kind == RecordKind::Value { values.push(handler.take_result().unwrap()); }
+            }
+            offset = end;
+            if offset == bytes.len() { break; }
+        }
+        decoder.finish().unwrap();
+        prop_assert_eq!(values, records.iter().map(expected).collect::<Vec<_>>());
+    }
+
     /// Any single value survives an encode -> decode round trip.
     #[test]
     fn roundtrip_single_record(v in arb_au_value()) {

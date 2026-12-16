@@ -14,13 +14,25 @@ pub struct AuRecordHandler<'a, V: ValueHandler> {
 
 impl<'a, V: ValueHandler> AuRecordHandler<'a, V> {
     pub fn new(dictionary: &'a mut Dictionary, value_handler: &'a mut V) -> Self {
-        AuRecordHandler {
+        Self::with_scratch(dictionary, value_handler, Vec::with_capacity(1 << 16))
+    }
+
+    pub(crate) const fn with_scratch(
+        dictionary: &'a mut Dictionary,
+        value_handler: &'a mut V,
+        str_buf: Vec<u8>,
+    ) -> Self {
+        Self {
             dictionary,
             value_handler,
-            str_buf: Vec::with_capacity(1 << 16),
+            str_buf,
             sor: 0,
             adding_to_dict: false,
         }
+    }
+
+    pub(crate) fn into_scratch(self) -> Vec<u8> {
+        self.str_buf
     }
 }
 

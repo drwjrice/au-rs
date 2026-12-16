@@ -8,9 +8,9 @@ use crate::handler::{RecordHandler, ValueHandler};
 const MAX_DEPTH: usize = 2048;
 
 fn expect(source: &mut BufferByteSource, expected: u8) -> Result<(), ParseError> {
-    let c = source
-        .next_byte()
-        .ok_or_else(|| ParseError::new(format!("Unexpected EOF, expected 0x{expected:02x}")))?;
+    let c = source.next_byte().ok_or_else(|| {
+        ParseError::incomplete(format!("Unexpected EOF, expected 0x{expected:02x}"))
+    })?;
     if c != expected {
         return Err(ParseError::new(format!(
             "Unexpected character: 0x{c:02x}, expected 0x{expected:02x}"
@@ -43,7 +43,7 @@ fn read_varint(source: &mut BufferByteSource) -> Result<u64, ParseError> {
         }
         let i = source
             .next_byte()
-            .ok_or_else(|| ParseError::new("Unexpected end of file"))?;
+            .ok_or_else(|| ParseError::incomplete("Unexpected end of file"))?;
         result |= ((i & 0x7f) as u64) << shift;
         shift += 7;
         if (i & 0x80) == 0 {
@@ -56,7 +56,7 @@ fn read_varint(source: &mut BufferByteSource) -> Result<u64, ParseError> {
 fn parse_format_version(source: &mut BufferByteSource) -> Result<u64, ParseError> {
     let c = source
         .next_byte()
-        .ok_or_else(|| ParseError::new("Expected version number, got EOF"))?;
+        .ok_or_else(|| ParseError::incomplete("Expected version number, got EOF"))?;
     let version = if (c & !0x1f) == SMALL_INT_POSITIVE {
         (c & 0x1f) as u64
     } else if c == Marker::Varint as u8 {
@@ -115,7 +115,7 @@ fn parse_full_string_record(
     let sov = source.pos();
     let c = source
         .next_byte()
-        .ok_or_else(|| ParseError::new("Expected a string, got EOF"))?;
+        .ok_or_else(|| ParseError::incomplete("Expected a string, got EOF"))?;
     let len = parse_string_length(source, c)?;
     handler.on_string_start(sov, len);
     let data = source.read_bytes(len)?;
@@ -137,7 +137,7 @@ pub fn parse_value<H: ValueHandler>(
     let sov = source.pos();
     let c = source
         .next_byte()
-        .ok_or_else(|| ParseError::new("Unexpected EOF at start of value"))?;
+        .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of value"))?;
 
     // High bit set -> small dict ref
     if c & 0x80 != 0 {
@@ -216,7 +216,7 @@ pub fn parse_value<H: ValueHandler>(
             loop {
                 match source.peek() {
                     Some(b) if b == Marker::ArrayEnd as u8 => break,
-                    None => return Err(ParseError::new("Unexpected EOF in array")),
+                    None => return Err(ParseError::incomplete("Unexpected EOF in array")),
                     _ => {}
                 }
                 parse_value(source, handler, depth + 1)?;
@@ -229,7 +229,7 @@ pub fn parse_value<H: ValueHandler>(
             loop {
                 match source.peek() {
                     Some(b) if b == Marker::ObjectEnd as u8 => break,
-                    None => return Err(ParseError::new("Unexpected EOF in object")),
+                    None => return Err(ParseError::incomplete("Unexpected EOF in object")),
                     _ => {}
                 }
                 parse_key(source, handler)?;
@@ -254,7 +254,7 @@ fn parse_key<H: ValueHandler>(
     let sov = source.pos();
     let c = source
         .next_byte()
-        .ok_or_else(|| ParseError::new("Unexpected EOF at start of key"))?;
+        .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of key"))?;
     if c & 0x80 != 0 {
         handler.on_dict_ref(sov, (c & !0x80) as usize);
         return Ok(());
@@ -293,7 +293,7 @@ fn parse_full_string_to_string(
 ) -> Result<String, ParseError> {
     let c = source
         .next_byte()
-        .ok_or_else(|| ParseError::new("Expected a string, got EOF"))?;
+        .ok_or_else(|| ParseError::incomplete("Expected a string, got EOF"))?;
     let len = parse_string_length(source, c)?;
     if len > max_len {
         return Err(ParseError::new("String too long"));
@@ -309,7 +309,7 @@ pub fn parse_record<H: RecordHandler>(
 ) -> Result<bool, ParseError> {
     let c = source
         .next_byte()
-        .ok_or_else(|| ParseError::new("Unexpected EOF at start of record"))?;
+        .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of record"))?;
     handler.on_record_start(source.pos() - 1);
 
     match c {
@@ -334,7 +334,7 @@ pub fn parse_record<H: RecordHandler>(
             loop {
                 match source.peek() {
                     Some(b) if b == Marker::RecordEnd as u8 => break,
-                    None => return Err(ParseError::new("Unexpected EOF in dict add")),
+                    None => return Err(ParseError::incomplete("Unexpected EOF in dict add")),
                     _ => {}
                 }
                 parse_full_string_record(source, handler)?;
@@ -346,9 +346,9 @@ pub fn parse_record<H: RecordHandler>(
             let backref = read_backref(source)?;
             let len = read_varint(source)? as usize;
             // `len` covers the value plus its 2-byte terminator (RecordEnd + '\n').
-            let value_len = len.checked_sub(2).ok_or_else(|| {
-                ParseError::new(format!("Value record length too small: {len}"))
-            })?;
+            let value_len = len
+                .checked_sub(2)
+                .ok_or_else(|| ParseError::new(format!("Value record length too small: {len}")))?;
             let start_of_value = source.pos();
             handler.on_value(backref as usize, value_len, source)?;
             term(source)?;

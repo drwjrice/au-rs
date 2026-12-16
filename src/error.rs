@@ -1,8 +1,9 @@
 use std::fmt;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParseError {
     message: String,
+    incomplete: bool,
 }
 
 impl ParseError {
@@ -10,7 +11,21 @@ impl ParseError {
     pub fn new(msg: impl Into<String>) -> Self {
         Self {
             message: msg.into(),
+            incomplete: false,
         }
+    }
+
+    pub(crate) fn incomplete(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            incomplete: true,
+        }
+    }
+
+    /// Whether additional input could complete this parse.
+    #[must_use]
+    pub const fn is_incomplete(&self) -> bool {
+        self.incomplete
     }
 
     /// The human-readable error message.

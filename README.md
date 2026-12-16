@@ -113,6 +113,85 @@ The crate's integration tests include a `ValueHandler` that reconstructs each
 record as a `serde_json::Value` (see `tests/common/mod.rs`); it lives in the test
 tree only, so the library itself carries **no runtime dependencies**.
 
+### Incremental input
+
+`streaming::StreamDecoder` owns the dictionary and a bounded reusable input
+buffer. It invokes the existing value parser only after a complete AU record is
+available. Feed bytes with `feed` (honor its accepted-byte count), or read into
+the buffer directly with `read_from`:
+
+```rust
+use au::{handler::ValueHandler, streaming::{DecodeStatus, StreamDecoder}};
+use std::io::Read;
+
+fn decode(reader: &mut impl Read, handler: &mut impl ValueHandler)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut decoder = StreamDecoder::new(16 << 20)?; // maximum pending record size
+    loop {
+        match decoder.next_record(handler)? {
+            DecodeStatus::Record(_) => {}, // inspect handler or yield here
+            DecodeStatus::NeedMore => {
+                if decoder.read_from(reader, 64 << 10)? == 0 { break; }
+            }
+        }
+    }
+    decoder.finish()?; // only when the source is known to be complete
+    Ok(())
+}
+```
+
+For live input, zero bytes means caught up: retain the decoder and poll the
+source again when more data arrives. `finish` diagnoses a truncated archive; it
+does not prevent later appends. All callback positions are absolute decompressed
+offsets. Concatenated H/C streams work without resetting the decoder.
+
+Input storage is independent of file length and distance between dictionary
+clears. Entire records must fit the configured limit; dictionary strings and
+decoded values have separate memory costs. Partial records never invoke the real
+handler. A malformed complete value can emit callbacks before failing, and parse
+errors latch the decoder to prevent replay. Dictionary-add framing may be
+rescanned on refill; individual large records are not cooperatively preempted.
+
+### Async input
+
+The non-default `tokio` feature exposes `au::streaming::tokio::AsyncReader`
+over `tokio::io::AsyncRead + Unpin`. It adds no runtime requirement; the default
+build has no async dependencies. The adapter uses a direct polling loop and the
+runtime-independent `StreamDecoder`.
+
+```rust
+use au::{handler::ValueHandler, streaming::{DecodeStatus, tokio::AsyncReader}};
+
+async fn decode(source: impl tokio::io::AsyncRead + Unpin, handler: &mut impl ValueHandler)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut reader = AsyncReader::new(source, 64 << 10, 16 << 20)?;
+    while let DecodeStatus::Record(_) = reader.next_record(handler).await? {
+        // Inspect handler or yield here.
+    }
+    reader.finish()?; // only when the source is known to be complete
+    Ok(())
+}
+```
+
+The adapter also exposes `poll_next_record`.
+An underlying zero-byte read returns `NeedMore`, even with a partial record.
+For live input, retain the reader and wait for a caller-owned notification or
+retry delay before calling again; the adapter does not sleep or follow files.
+Call `finish` only to validate final EOF after draining records. Dropping a
+pending `next_record` future retains buffered bytes without replaying callbacks.
+
+Custom runtimes can use the same public API as the Tokio adapter:
+drain `StreamDecoder::next_record` to `NeedMore`, call `prepare_read(chunk_size)`,
+and poll the source into the returned `RefillBuffer::buffer()` slice. On success,
+`commit(n)` validates the byte count and retains only those bytes. Drop the
+reservation on `Pending` or error to discard the refill while retaining previous
+partial input and dictionary state. Keep reservations local to one poll so
+cancellation cannot leave unused zero-filled bytes as input. The source must
+register its own wakeup; a zero read remains temporary EOF. See
+[`prepare_read`](src/streaming.rs) for a framework-free custom adapter example.
+
 ## Dictionary tuning
 
 `AuEncoder::with_options` / `with_full_options` control how the interning
@@ -133,6 +212,7 @@ and `clear_dictionary`.
 | `encoder`           | `AuEncoder` — record framing, dictionary lifecycle    |
 | `writer`            | `AuWriter` — fluent value/record encoding             |
 | `decoder`           | `parse_value` / `parse_record` / `parse_stream`       |
+| `streaming`         | Incremental framing, persistent dictionary, reusable input |
 | `handler`           | `ValueHandler` / `RecordHandler` traits               |
 | `record_handler`    | `AuRecordHandler` bridging records to a value handler  |
 | `string_intern`     | Interning table used while encoding                   |
