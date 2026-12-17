@@ -150,8 +150,11 @@ Input storage is independent of file length and distance between dictionary
 clears. Entire records must fit the configured limit; dictionary strings and
 decoded values have separate memory costs. Partial records never invoke the real
 handler. A malformed complete value can emit callbacks before failing, and parse
-errors latch the decoder to prevent replay. Dictionary-add framing may be
-rescanned on refill; individual large records are not cooperatively preempted.
+errors latch the decoder to prevent replay.
+
+Framing resumes after refills and cancelled reads, even when the input buffer
+is compacted. The framer scans each complete dictionary entry header once.
+Individual large records are not cooperatively preempted.
 
 ### Async input
 

@@ -9,7 +9,11 @@
 //! Input storage is reused and bounded by the configured maximum pending record size,
 //! independently of dictionary-clear intervals. Dictionary strings are owned and
 //! can grow independently. A whole record must fit; this is not fragment-level
-//! value parsing. Partial dictionary-add records are probed again after refills.
+//! value parsing.
+//!
+//! Framing resumes at record-relative offsets across refills, compaction and
+//! cancelled reads. The framer retries split length prefixes but scans each
+//! complete dictionary entry header only once.
 
 use std::io::{self, Read};
 
@@ -46,6 +50,9 @@ pub struct StreamDecoder {
     offset: usize,
     max_pending: usize,
     peak_capacity: usize,
+    frame: FrameState,
+    #[cfg(test)]
+    entry_headers: usize,
     dictionary: Dictionary,
     scratch: Vec<u8>,
     failure: Option<ParseError>,
@@ -102,6 +109,9 @@ impl StreamDecoder {
             offset: 0,
             max_pending,
             peak_capacity: 0,
+            frame: FrameState::Start,
+            #[cfg(test)]
+            entry_headers: 0,
             dictionary: Dictionary::new(),
             scratch: Vec::new(),
             failure: None,
@@ -267,11 +277,17 @@ impl StreamDecoder {
         handler: &mut impl ValueHandler,
     ) -> Result<DecodeStatus, ParseError> {
         let bytes = &self.input[self.cursor..self.end];
-        let Some(frame_len) = FrameState::Start.scan(bytes, self.max_pending, self.position())?
-        else {
+        let offset = self.position();
+        let Some(frame_len) = self.frame.scan(
+            bytes,
+            self.max_pending,
+            offset,
+            #[cfg(test)]
+            &mut self.entry_headers,
+        )? else {
             return Ok(DecodeStatus::NeedMore);
         };
-        let mut source = BufferByteSource::with_offset(&bytes[..frame_len], self.position());
+        let mut source = BufferByteSource::with_offset(&bytes[..frame_len], offset);
         let mut record_handler = AuRecordHandler::with_scratch(
             &mut self.dictionary,
             handler,
@@ -285,6 +301,7 @@ impl StreamDecoder {
             return Err(ParseError::new("record length does not match frame"));
         }
         self.cursor += frame_len;
+        self.frame = FrameState::Start;
         let kind = match bytes[0] {
             b'H' => RecordKind::Header,
             b'C' => RecordKind::DictionaryClear,
@@ -308,6 +325,61 @@ impl StreamDecoder {
             )));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn dictionary_framing_scans_each_complete_header_once() {
+    use DecodeStatus::{NeedMore, Record};
+    use RecordKind::{DictionaryAdd, DictionaryClear, Value};
+
+    struct Strings(Vec<u8>);
+    impl ValueHandler for Strings {
+        fn on_string_fragment(&mut self, fragment: &[u8]) {
+            self.0.extend(fragment);
+        }
+    }
+
+    let clear = b"C\x61\x0f\n";
+    let mut add = b"A\x04\0\0\0\x22\x0f\n".to_vec();
+    add.extend(b"\x21a".repeat(64));
+    add.extend(b"\x05\x80\x01");
+    add.extend([b'x'; 128]);
+    add.extend(b"\x0f\n");
+
+    // Reference entries 0 and 65 in the dictionary at offset zero.
+    let mut value = vec![b'V'];
+    value.extend(((clear.len() + add.len()) as u32).to_le_bytes());
+    value.extend(b"\x08\x0b\x0a\0\x0a\x41\x0c\x0f\n");
+
+    for size in 1..=add.len() {
+        let mut decoder = StreamDecoder::new(512).unwrap();
+        let mut strings = Strings(Vec::new());
+        decoder.feed(clear).unwrap();
+
+        for (i, chunk) in add.chunks(size).enumerate() {
+            decoder.feed(chunk).unwrap();
+            let mut next = || decoder.next_record(&mut strings).unwrap();
+            if i == 0 {
+                assert_eq!(next(), Record(DictionaryClear));
+            }
+            if (i + 1) * size >= add.len() {
+                assert_eq!(next(), Record(DictionaryAdd));
+                break;
+            }
+
+            assert_eq!(next(), NeedMore);
+            // Compact the consumed clear and cancel a partially written refill.
+            decoder.prepare_read(8).unwrap().buffer().fill(0xff);
+            assert_eq!(decoder.next_record(&mut strings).unwrap(), NeedMore);
+            assert_eq!(decoder.position(), clear.len());
+        }
+
+        assert_eq!(decoder.entry_headers, 66, "chunk size {size}");
+        decoder.feed(&value).unwrap();
+        assert_eq!(decoder.next_record(&mut strings).unwrap(), Record(Value));
+        assert_eq!(strings.0, [b"\x0f\n".as_slice(), &[b'x'; 128]].concat());
+        decoder.finish().unwrap();
     }
 }
 

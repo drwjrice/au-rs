@@ -17,6 +17,7 @@ impl FrameState {
         bytes: &[u8],
         limit: usize,
         offset: usize,
+        #[cfg(test)] entry_headers: &mut usize,
     ) -> Result<Option<usize>, ParseError> {
         let exceeds = || {
             ParseError::new(format!(
@@ -86,6 +87,10 @@ impl FrameState {
                         return Ok(None);
                     };
 
+                    #[cfg(test)]
+                    {
+                        *entry_headers += 1;
+                    }
                     let next = boundary(source.pos(), len)?;
                     boundary(next, 2)?;
                     *self = Self::DictionaryAdd { next };
