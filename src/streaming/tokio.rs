@@ -45,17 +45,11 @@ impl<R: AsyncRead + Unpin> AsyncReader<R> {
             }
             let mut refill = self.decoder.prepare_read(self.chunk_size)?;
             let mut buf = ReadBuf::new(refill.buffer());
-            let result = Pin::new(&mut self.reader).poll_read(cx, &mut buf);
-            let n = match &result {
-                Poll::Ready(Ok(())) => buf.filled().len(),
-                _ => 0,
-            };
+            std::task::ready!(Pin::new(&mut self.reader).poll_read(cx, &mut buf))?;
+            let n = buf.filled().len();
             refill.commit(n)?;
-            match result {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) if n == 0 => return Poll::Ready(Ok(DecodeStatus::NeedMore)),
-                Poll::Ready(Ok(())) => {}
+            if n == 0 {
+                return Poll::Ready(Ok(DecodeStatus::NeedMore));
             }
         }
     }

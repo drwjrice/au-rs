@@ -184,11 +184,13 @@ pending `next_record` future retains buffered bytes without replaying callbacks.
 
 Custom runtimes can use the same public API as the Tokio adapter:
 drain `StreamDecoder::next_record` to `NeedMore`, call `prepare_read(chunk_size)`,
-and poll the source into the returned `RefillBuffer::buffer()` slice. On success,
+and poll the source into the returned `RefillBuffer::buffer()` slice. The slice
+is initialized but its contents are unspecified: it may contain previous input
+or abandoned writes. Overwrite every byte you commit. On success,
 `commit(n)` validates the byte count and retains only those bytes. Drop the
 reservation on `Pending` or error to discard the refill while retaining previous
 partial input and dictionary state. Keep reservations local to one poll so
-cancellation cannot leave unused zero-filled bytes as input. The source must
+cancellation leaves uncommitted bytes out of the input. The source must
 register its own wakeup; a zero read remains temporary EOF. See
 [`prepare_read`](src/streaming.rs) for a framework-free custom adapter example.
 

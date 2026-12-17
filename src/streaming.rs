@@ -42,8 +42,10 @@ struct Probe;
 impl RecordHandler for Probe {}
 
 pub struct StreamDecoder {
+    // Length tracks initialized storage; only input[cursor..end] is pending.
     input: Vec<u8>,
     cursor: usize,
+    end: usize,
     offset: usize,
     max_pending: usize,
     peak_capacity: usize,
@@ -59,14 +61,15 @@ pub struct StreamDecoder {
 /// Keep it local to a single read/poll; do not retain it across `Pending`.
 #[must_use = "write and commit successful bytes, or drop to discard the refill"]
 pub struct RefillBuffer<'a> {
-    input: &'a mut Vec<u8>,
-    start: usize,
+    allowance: &'a mut [u8],
+    end: &'a mut usize,
 }
 
 impl RefillBuffer<'_> {
-    /// The zero-filled writable allowance, bounded by the decoder's input limit.
+    /// Initialized writable bytes with unspecified contents, possibly previous
+    /// input or abandoned writes. Overwrite every byte you commit.
     pub fn buffer(&mut self) -> &mut [u8] {
-        &mut self.input[self.start..]
+        self.allowance
     }
 
     /// Append the first `n` bytes written by a successful read.
@@ -74,21 +77,15 @@ impl RefillBuffer<'_> {
     /// Consumes the reservation and discards the unused suffix. A count larger
     /// than the allowance returns `InvalidInput` and discards the entire refill.
     /// Zero commits nothing; it does not mark final EOF or reset the dictionary.
-    pub fn commit(mut self, n: usize) -> io::Result<()> {
-        if n > self.input.len() - self.start {
+    pub fn commit(self, n: usize) -> io::Result<()> {
+        if n > self.allowance.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "read count exceeds refill allowance",
             ));
         }
-        self.start += n;
+        *self.end += n;
         Ok(())
-    }
-}
-
-impl Drop for RefillBuffer<'_> {
-    fn drop(&mut self) {
-        self.input.truncate(self.start);
     }
 }
 
@@ -104,6 +101,7 @@ impl StreamDecoder {
         Ok(Self {
             input: Vec::new(),
             cursor: 0,
+            end: 0,
             offset: 0,
             max_pending,
             peak_capacity: 0,
@@ -120,7 +118,7 @@ impl StreamDecoder {
 
     #[must_use]
     pub const fn pending(&self) -> usize {
-        self.input.len() - self.cursor
+        self.end - self.cursor
     }
 
     /// High-water input allocation; excludes dictionary and handler storage.
@@ -131,15 +129,14 @@ impl StreamDecoder {
 
     fn compact(&mut self) {
         if self.cursor != 0 {
-            self.input.copy_within(self.cursor.., 0);
-            self.input.truncate(self.pending());
+            self.input.copy_within(self.cursor..self.end, 0);
+            self.end -= self.cursor;
             self.offset += self.cursor;
             self.cursor = 0;
         }
     }
 
-    fn reserve(&mut self, additional: usize) {
-        let needed = self.input.len() + additional;
+    fn reserve(&mut self, needed: usize) {
         if needed > self.input.capacity() {
             let target = needed
                 .max(self.input.capacity().saturating_mul(2))
@@ -156,13 +153,16 @@ impl StreamDecoder {
             return Err(error.clone());
         }
         self.compact();
-        let n = bytes.len().min(self.max_pending - self.input.len());
+        let n = bytes.len().min(self.max_pending - self.end);
+        let end = self.end + n;
         self.offset
-            .checked_add(self.input.len())
-            .and_then(|end| end.checked_add(n))
+            .checked_add(end)
             .ok_or_else(|| ParseError::new("stream position overflow"))?;
-        self.reserve(n);
-        self.input.extend_from_slice(&bytes[..n]);
+        self.reserve(end);
+        let reused = n.min(self.input.len() - self.end);
+        self.input[self.end..self.end + reused].copy_from_slice(&bytes[..reused]);
+        self.input.extend_from_slice(&bytes[reused..n]);
+        self.end = end;
         Ok(n)
     }
 
@@ -176,7 +176,9 @@ impl StreamDecoder {
         Ok(n)
     }
 
-    /// Reserve up to `chunk_size` zero-filled bytes for a direct read.
+    /// Reserve up to `chunk_size` initialized bytes for a direct read.
+    /// Contents are unspecified and may include previous input or abandoned
+    /// writes. Overwrite every byte you commit.
     ///
     /// Drain [`next_record`](Self::next_record) to [`DecodeStatus::NeedMore`]
     /// before refilling. Consumed bytes are compacted without changing absolute
@@ -185,8 +187,7 @@ impl StreamDecoder {
     /// a full buffer returns `InvalidInput`; latched parse errors are returned too.
     ///
     /// Commit only the count from a successful read. Drop the reservation on
-    /// error or `Pending`, even if the source wrote into the slice. This discards
-    /// unused zero-filled bytes before another decode or cancellation. A zero
+    /// error or `Pending`, even if the source wrote into the slice. A zero
     /// read is temporary EOF: the caller decides when to call [`finish`](Self::finish).
     /// The source/runtime must register a real wakeup before returning `Pending`;
     /// the decoder provides neither readiness notifications nor follow polling.
@@ -227,23 +228,24 @@ impl StreamDecoder {
             return Err(io::Error::other(error.clone()));
         }
         self.compact();
-        let n = chunk_size.min(self.max_pending - self.input.len());
+        let n = chunk_size.min(self.max_pending - self.end);
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "zero refill allowance",
             ));
         }
+        let limit = self.end + n;
         self.offset
-            .checked_add(self.input.len())
-            .and_then(|end| end.checked_add(n))
+            .checked_add(limit)
             .ok_or_else(|| io::Error::other("stream position overflow"))?;
-        self.reserve(n);
-        let start = self.input.len();
-        self.input.resize(start + n, 0);
+        if limit > self.input.len() {
+            self.reserve(limit);
+            self.input.resize(limit, 0);
+        }
         Ok(RefillBuffer {
-            input: &mut self.input,
-            start,
+            allowance: &mut self.input[self.end..limit],
+            end: &mut self.end,
         })
     }
 
@@ -267,7 +269,7 @@ impl StreamDecoder {
         &mut self,
         handler: &mut impl ValueHandler,
     ) -> Result<DecodeStatus, ParseError> {
-        let bytes = &self.input[self.cursor..];
+        let bytes = &self.input[self.cursor..self.end];
         let Some(&tag) = bytes.first() else {
             return Ok(DecodeStatus::NeedMore);
         };
@@ -321,4 +323,18 @@ impl StreamDecoder {
         }
         Ok(())
     }
+}
+
+#[test]
+fn reservations_reuse_initialized_storage_without_clearing() {
+    let mut decoder = StreamDecoder::new(16).unwrap();
+    decoder.prepare_read(8).unwrap().buffer().fill(0xab);
+
+    for size in [4, 8, 12, 8] {
+        decoder.prepare_read(size).unwrap().commit(0).unwrap();
+        assert_eq!(&decoder.input[..8], &[0xab; 8]);
+    }
+
+    assert_eq!(decoder.input.len(), 12);
+    decoder.finish().unwrap();
 }
