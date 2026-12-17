@@ -1,7 +1,7 @@
 use crate::error::ParseError;
 
 pub struct Dict {
-    dictionary: Vec<String>,
+    dictionary: Vec<Vec<u8>>,
     start_pos: usize,
     last_dict_pos: usize,
 }
@@ -22,7 +22,7 @@ impl Dict {
         self.last_dict_pos = sor;
     }
 
-    pub fn add(&mut self, sor: usize, value: String) {
+    pub fn add(&mut self, sor: usize, value: Vec<u8>) {
         self.dictionary.push(value);
         self.last_dict_pos = sor;
     }
@@ -32,7 +32,7 @@ impl Dict {
         self.start_pos <= sor && sor <= self.last_dict_pos
     }
 
-    pub fn at(&self, idx: usize) -> Result<&str, ParseError> {
+    pub fn at(&self, idx: usize) -> Result<&[u8], ParseError> {
         if idx >= self.dictionary.len() {
             return Err(ParseError::new(format!(
                 "Dictionary reference index {} out of range. Dictionary started at position {}, \

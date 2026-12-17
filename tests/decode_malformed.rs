@@ -187,8 +187,52 @@ fn replayed_add_targets_only_the_referenced_generation_once() {
     }
     let old = dict.find_dictionary_ref(4, 4).unwrap();
     assert_eq!(old.size(), 2);
-    assert_eq!((old.at(0).unwrap(), old.at(1).unwrap()), ("x", "y"));
+    assert_eq!(old.at(0).unwrap(), b"x");
+    assert_eq!(old.at(1).unwrap(), b"y");
     assert_eq!(dict.find_dictionary_ref(100, 0).unwrap().size(), 0);
+}
+
+#[test]
+fn inline_and_interned_keys_and_values_preserve_bytes() {
+    #[derive(Default)]
+    struct Strings(Vec<(usize, Vec<u8>)>);
+    impl ValueHandler for Strings {
+        fn on_string_start(&mut self, _: usize, len: usize) {
+            self.0.push((len, Vec::new()));
+        }
+        fn on_string_fragment(&mut self, fragment: &[u8]) {
+            self.0.last_mut().unwrap().1.extend_from_slice(fragment);
+        }
+    }
+
+    let key = b"\xff\0\xc3\xa9";
+    let value = b"\xe2\x82\xac\0\xff";
+    let pair = [&b"\x24"[..], key, b"\x25", value].concat();
+    let expected = [(key.len(), key.to_vec()), (value.len(), value.to_vec())];
+    for fields in [pair.as_slice(), b"\x80\x81"] {
+        let mut bytes = b"Ca\x0f\nA\x04\0\0\0".to_vec();
+        bytes.extend_from_slice(&pair);
+        bytes.extend_from_slice(b"\x0f\n");
+        let backref = u32::try_from(bytes.len() - 4).unwrap();
+        bytes.push(b'V');
+        bytes.extend_from_slice(&backref.to_le_bytes());
+        bytes.extend([u8::try_from(fields.len() + 4).unwrap(), 0x0d]);
+        bytes.extend_from_slice(fields);
+        bytes.extend_from_slice(b"\x0e\x0f\n");
+
+        let mut dict = Dictionary::new();
+        let mut buffered = Strings::default();
+        let mut handler = AuRecordHandler::new(&mut dict, &mut buffered);
+        parse_stream(&mut BufferByteSource::new(&bytes), &mut handler, false).unwrap();
+        assert_eq!(buffered.0, expected);
+
+        let mut decoder = StreamDecoder::new(128).unwrap();
+        let mut streamed = Strings::default();
+        decoder.feed(&bytes).unwrap();
+        while let DecodeStatus::Record(_) = decoder.next_record(&mut streamed).unwrap() {}
+        decoder.finish().unwrap();
+        assert_eq!(streamed.0, expected);
+    }
 }
 
 #[test]

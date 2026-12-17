@@ -81,8 +81,9 @@ impl<V: ValueHandler> RecordHandler for AuRecordHandler<'_, V> {
 
     fn on_string_end(&mut self) {
         if let Some(slot) = self.add_slot {
-            let s = String::from_utf8_lossy(&self.str_buf).into_owned();
-            self.dictionary.slot_mut(slot).add(self.sor, s);
+            self.dictionary
+                .slot_mut(slot)
+                .add(self.sor, self.str_buf.clone());
         }
     }
 
@@ -135,7 +136,7 @@ impl<V: ValueHandler> ValueHandler for DictValueHandler<'_, V> {
             .at(dict_idx)
             .map_err(|err| ParseError::new(format!("At offset {pos}: {err}")))?;
         self.inner.on_string_start(pos, s.len());
-        self.inner.on_string_fragment(s.as_bytes());
+        self.inner.on_string_fragment(s);
         self.inner.on_string_end();
         Ok(())
     }
