@@ -58,6 +58,7 @@ dependencies = [
  "criterion",
  "proptest",
  "schnellru",
+ "serde",
  "serde_json",
  "tokio",
 ]
