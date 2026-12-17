@@ -32,18 +32,24 @@ impl Dict {
         self.start_pos <= sor && sor <= self.last_dict_pos
     }
 
+    #[inline]
     pub fn at(&self, idx: usize) -> Result<&[u8], ParseError> {
         if idx >= self.dictionary.len() {
-            return Err(ParseError::new(format!(
-                "Dictionary reference index {} out of range. Dictionary started at position {}, \
-                 last add occurred at position {}, and currently has {} entries.",
-                idx,
-                self.start_pos,
-                self.last_dict_pos,
-                self.dictionary.len()
-            )));
+            return Err(self.bad_index(idx));
         }
         Ok(&self.dictionary[idx])
+    }
+
+    #[cold]
+    fn bad_index(&self, idx: usize) -> ParseError {
+        ParseError::new(format!(
+            "Dictionary reference index {} out of range. Dictionary started at position {}, \
+             last add occurred at position {}, and currently has {} entries.",
+            idx,
+            self.start_pos,
+            self.last_dict_pos,
+            self.dictionary.len()
+        ))
     }
 
     #[must_use]
