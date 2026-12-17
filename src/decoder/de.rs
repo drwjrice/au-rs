@@ -3,8 +3,11 @@ use super::{
     inline_string_len, read_double, read_le_u64, read_string_operand, read_varint, small_dict_ref,
 };
 use crate::dictionary::Dict;
-use serde::de::{self, Deserialize, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Error as _, IgnoredAny, Visitor};
 use std::fmt;
+
+// Recursive Serde visitors use more stack per container than callbacks.
+const MAX_DEPTH: usize = 256;
 
 #[cfg(test)]
 mod tests;
@@ -13,7 +16,7 @@ mod tests;
 enum Cause {
     Format(ParseError),
     Data(String),
-    Unsupported(&'static str),
+    Limit,
 }
 
 #[derive(Clone, Debug)]
@@ -29,13 +32,6 @@ impl Error {
             pos: Some(pos),
         }
     }
-
-    const fn unsupported(request: &'static str) -> Self {
-        Self {
-            cause: Cause::Unsupported(request),
-            pos: None,
-        }
-    }
 }
 
 impl fmt::Display for Error {
@@ -46,7 +42,7 @@ impl fmt::Display for Error {
         match &self.cause {
             Cause::Format(error) => error.fmt(f),
             Cause::Data(message) => f.write_str(message),
-            Cause::Unsupported(request) => write!(f, "unsupported {request}"),
+            Cause::Limit => f.write_str("nesting limit exceeded"),
         }
     }
 }
@@ -73,6 +69,8 @@ struct Deserializer<'de> {
     source: BufferByteSource<'de>,
     dict: &'de Dict,
     first_error: Option<Error>,
+    depth: usize,
+    key: bool,
 }
 
 #[allow(dead_code)] // Private until the framed decoder calls it.
@@ -85,6 +83,8 @@ fn decode<'de, T: Deserialize<'de>>(
         source,
         dict,
         first_error: None,
+        depth: 0,
+        key: false,
     };
     let result = T::deserialize(&mut de);
     if let Some(error) = de.first_error {
@@ -185,10 +185,7 @@ impl<'de> Deserializer<'de> {
                     source.read_bytes(len).map_err(parse)?
                 }
                 Ok(Marker::ArrayStart | Marker::ObjectStart) => {
-                    return Err(Error {
-                        cause: Cause::Unsupported("container"),
-                        pos: Some(start),
-                    });
+                    return Err(Error::custom("expected scalar"));
                 }
                 _ => {
                     return Err(parse(ParseError::new(format!(
@@ -198,26 +195,288 @@ impl<'de> Deserializer<'de> {
             }
         };
         if bytes {
-            visitor.visit_borrowed_bytes(raw)
-        } else {
-            visitor.visit_borrowed_str(std::str::from_utf8(raw).map_err(de::Error::custom)?)
+            if self.key {
+                std::str::from_utf8(raw).map_err(Error::custom)?;
+            }
+            return visitor.visit_borrowed_bytes(raw);
         }
+        visitor.visit_borrowed_str(std::str::from_utf8(raw).map_err(Error::custom)?)
+    }
+
+    fn tag(&self) -> Result<u8, Error> {
+        self.source.peek().ok_or_else(|| {
+            Error::format(self.source.pos(), ParseError::incomplete("Expected value"))
+        })
+    }
+
+    fn string_tag(&self) -> Result<bool, Error> {
+        let tag = self.tag()?;
+        Ok(inline_string_len(tag).is_some()
+            || small_dict_ref(tag).is_some()
+            || matches!(Marker::try_from(tag), Ok(Marker::String | Marker::DictRef)))
+    }
+
+    fn check_key(&self) -> Result<(), Error> {
+        if !self.string_tag()? {
+            return Err(Error::format(
+                self.source.pos(),
+                ParseError::new("Expected string key"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn value_tag(&self) -> Result<u8, Error> {
+        let tag = self.tag()?;
+        if matches!(
+            Marker::try_from(tag),
+            Ok(Marker::ArrayEnd | Marker::ObjectEnd | Marker::RecordEnd)
+        ) {
+            return Err(Error::format(
+                self.source.pos(),
+                ParseError::new("Unexpected delimiter"),
+            ));
+        }
+        Ok(tag)
+    }
+
+    fn seed<S: DeserializeSeed<'de>>(&mut self, seed: S, key: bool) -> Result<S::Value, Error> {
+        if let Some(error) = &self.first_error {
+            return Err(error.clone());
+        }
+        if key {
+            self.check_key().map_err(|e| self.remember(e))?;
+        }
+        let start = self.source.pos();
+        self.key = key;
+        let result = seed.deserialize(&mut *self);
+        self.key = false;
+        let value = result.map_err(|e| self.remember(e))?;
+        if self.source.pos() == start {
+            return Err(self.remember(Error::custom("seed consumed no value")));
+        }
+        Ok(value)
+    }
+
+    fn open(&mut self) -> Result<(), Error> {
+        if self.depth == MAX_DEPTH {
+            return Err(Error {
+                cause: Cause::Limit,
+                pos: Some(self.source.pos()),
+            });
+        }
+        self.source.next_byte();
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.source.next_byte();
+        self.depth -= 1;
+    }
+
+    // Track outstanding delimiters without adding recursive visitor frames.
+    fn skip(&mut self) -> Result<(), Error> {
+        let mut ends = Vec::new();
+        loop {
+            match Marker::try_from(self.tag()?) {
+                Ok(Marker::ArrayStart) => {
+                    self.open()?;
+                    ends.push(Marker::ArrayEnd);
+                }
+                Ok(Marker::ObjectStart) => {
+                    self.open()?;
+                    ends.push(Marker::ObjectEnd);
+                }
+                _ => {
+                    self.scalar(IgnoredAny, true)?;
+                }
+            }
+            loop {
+                let Some(&end) = ends.last() else {
+                    return Ok(());
+                };
+                if self.tag()? != end as u8 {
+                    if end == Marker::ObjectEnd {
+                        self.check_key()?;
+                        self.scalar(IgnoredAny, false)?;
+                    }
+                    break;
+                }
+                self.close();
+                ends.pop();
+            }
+        }
+    }
+
+    fn array<V: Visitor<'de>>(
+        &mut self,
+        visitor: V,
+        len: Option<usize>,
+    ) -> Result<V::Value, Error> {
+        self.open()?;
+        let mut seq = Array { de: self, count: 0 };
+        let value = visitor.visit_seq(&mut seq)?;
+        while de::SeqAccess::next_element::<IgnoredAny>(&mut seq)?.is_some() {}
+        if len.is_some_and(|n| n != seq.count) {
+            return Err(Error::custom("wrong tuple length"));
+        }
+        self.close();
+        Ok(value)
+    }
+
+    fn object<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, Error> {
+        self.open()?;
+        let mut map = Object {
+            de: self,
+            pending: false,
+        };
+        let value = visitor.visit_map(&mut map)?;
+        if map.pending {
+            de::MapAccess::next_value::<IgnoredAny>(&mut map)?;
+        }
+        while de::MapAccess::next_entry::<IgnoredAny, IgnoredAny>(&mut map)?.is_some() {}
+        self.close();
+        Ok(value)
+    }
+
+    fn enumeration<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, Error> {
+        let unit = self.string_tag()?;
+        if !unit {
+            if self.value_tag()? != Marker::ObjectStart as u8 {
+                return Err(Error::custom("expected variant name or object"));
+            }
+            self.open()?;
+        }
+        let mut variant = Variant {
+            de: self,
+            unit,
+            consumed: false,
+        };
+        let value = visitor.visit_enum(&mut variant)?;
+        if !variant.consumed {
+            return Err(Error::custom("missing variant"));
+        }
+        if !unit {
+            if self.tag()? != Marker::ObjectEnd as u8 {
+                self.check_key()?;
+                return Err(Error::custom("expected single variant entry"));
+            }
+            self.close();
+        }
+        Ok(value)
     }
 }
 
-macro_rules! unsupported {
-    ($($method:ident $(, $arg:ty)*;)*) => {$(
-        fn $method<V: Visitor<'de>>(self, $(_: $arg,)* _: V) -> Result<V::Value, Error> {
-            Err(self.remember(Error::unsupported(stringify!($method))))
+struct Variant<'a, 'de> {
+    de: &'a mut Deserializer<'de>,
+    unit: bool,
+    consumed: bool,
+}
+
+impl<'de> de::EnumAccess<'de> for &mut Variant<'_, 'de> {
+    type Error = Error;
+    type Variant = Self;
+    fn variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<(S::Value, Self), Error> {
+        let name = self.de.seed(seed, true)?;
+        Ok((name, self))
+    }
+}
+
+impl<'de> Variant<'_, 'de> {
+    fn payload(&mut self) -> Result<&mut Deserializer<'de>, Error> {
+        if self.unit {
+            return Err(self.de.remember(Error::custom("expected variant payload")));
         }
-    )*};
+        self.consumed = true;
+        Ok(self.de)
+    }
+}
+
+impl<'de> de::VariantAccess<'de> for &mut Variant<'_, 'de> {
+    type Error = Error;
+    fn unit_variant(self) -> Result<(), Error> {
+        if !self.unit {
+            return Err(self
+                .de
+                .remember(Error::custom("expected unit variant name")));
+        }
+        self.consumed = true;
+        Ok(())
+    }
+    fn newtype_variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<S::Value, Error> {
+        self.payload()?.seed(seed, false)
+    }
+    fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Error> {
+        de::Deserializer::deserialize_tuple(self.payload()?, len, visitor)
+    }
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        de::Deserializer::deserialize_struct(self.payload()?, "", fields, visitor)
+    }
+}
+
+struct Array<'a, 'de> {
+    de: &'a mut Deserializer<'de>,
+    count: usize,
+}
+
+impl<'de> de::SeqAccess<'de> for Array<'_, 'de> {
+    type Error = Error;
+    fn next_element_seed<S: DeserializeSeed<'de>>(
+        &mut self,
+        seed: S,
+    ) -> Result<Option<S::Value>, Error> {
+        if self.de.source.peek() == Some(Marker::ArrayEnd as u8) {
+            return Ok(None);
+        }
+        self.count += 1;
+        self.de.seed(seed, false).map(Some)
+    }
+}
+
+struct Object<'a, 'de> {
+    de: &'a mut Deserializer<'de>,
+    pending: bool,
+}
+
+impl<'de> de::MapAccess<'de> for Object<'_, 'de> {
+    type Error = Error;
+    fn next_key_seed<S: DeserializeSeed<'de>>(
+        &mut self,
+        seed: S,
+    ) -> Result<Option<S::Value>, Error> {
+        if self.pending {
+            return Err(self.de.remember(Error::custom("expected map value")));
+        }
+        if self.de.source.peek() == Some(Marker::ObjectEnd as u8) {
+            return Ok(None);
+        }
+        self.pending = true;
+        self.de.seed(seed, true).map(Some)
+    }
+    fn next_value_seed<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<S::Value, Error> {
+        if !self.pending {
+            return Err(self.de.remember(Error::custom("expected map key")));
+        }
+        self.pending = false;
+        self.de.seed(seed, false)
+    }
 }
 
 impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.scalar(visitor, false).map_err(|e| self.remember(e))
+        match self.source.peek().and_then(|b| Marker::try_from(b).ok()) {
+            Some(Marker::ArrayStart) => self.array(visitor, None),
+            Some(Marker::ObjectStart) => self.object(visitor),
+            _ => self.scalar(visitor, false),
+        }
+        .map_err(|e| self.remember(e))
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -251,16 +510,47 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     // Serde's integer visitors check sign and target width directly from i64/u64.
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        unit unit_struct identifier
+        unit unit_struct identifier seq map
     }
 
-    unsupported! {
-        deserialize_seq;
-        deserialize_tuple, usize;
-        deserialize_tuple_struct, &'static str, usize;
-        deserialize_map;
-        deserialize_struct, &'static str, &'static [&'static str];
-        deserialize_enum, &'static str, &'static [&'static str];
-        deserialize_ignored_any;
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.enumeration(visitor).map_err(|e| self.remember(e))
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.skip()
+            .and_then(|()| visitor.visit_unit())
+            .map_err(|e| self.remember(e))
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Error> {
+        if self.value_tag().map_err(|e| self.remember(e))? != Marker::ArrayStart as u8 {
+            return Err(self.remember(Error::custom("expected array")));
+        }
+        self.array(visitor, Some(len)).map_err(|e| self.remember(e))
+    }
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.deserialize_tuple(len, visitor)
+    }
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        if self.value_tag().map_err(|e| self.remember(e))? != Marker::ObjectStart as u8 {
+            return Err(self.remember(Error::custom("expected object")));
+        }
+        self.deserialize_any(visitor)
     }
 }

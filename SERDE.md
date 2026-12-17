@@ -124,6 +124,10 @@ it through their existing parse-error paths. Reader I/O errors remain distinct
 and do not latch as decode failures. `finish()` alone detecting an incomplete
 tail remains a non-latching EOF check.
 
-The goal is 2,048 simultaneously open arrays and objects for both decode and
-skip, pending stack-safety verification. Existing numeric edge cases (including
+Serde decoding and skipping share a limit of 256 simultaneously open arrays
+and objects. The 257th opening marker produces a limit error. Recursive Serde
+visitors can use more stack than callbacks, whose limit remains 2,048. Actual
+stack requirements depend on the target type and build profile.
+
+Existing numeric edge cases (including
 `i64::MIN` magnitude handling) require separate review before claiming coverage.

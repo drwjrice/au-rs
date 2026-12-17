@@ -1,5 +1,6 @@
 use super::*;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 const OFFSET: usize = 321;
 
@@ -253,21 +254,245 @@ fn caught_errors_still_fail_decode() {
     }
 }
 
-#[test]
-fn unsupported_requests() {
+fn check_depth<T: de::DeserializeOwned + fmt::Debug>(prefix: &[u8], end: u8) {
     let dict = Dict::new(0);
+    let nested = |n| [prefix.repeat(n), vec![0], vec![end; n]].concat();
 
-    let errors = [
-        read::<Any>(&[11, 12], &dict).unwrap_err(),
-        read::<Vec<u8>>(&[11, 12], &dict).unwrap_err(),
-        read::<(bool,)>(&[11, 1, 12], &dict).unwrap_err(),
-        read::<std::collections::BTreeMap<String, bool>>(&[13, 14], &dict).unwrap_err(),
-        read::<Result<(), ()>>(&[0], &dict).unwrap_err(),
-        read::<de::IgnoredAny>(&[0], &dict).unwrap_err(),
+    let valid = read::<T>(&nested(256), &dict);
+    let error = read::<T>(&nested(257), &dict).unwrap_err();
+
+    assert!(valid.is_ok());
+    assert!(matches!(error.cause, Cause::Limit));
+    assert_eq!(error.pos, Some(OFFSET + 256 * prefix.len()));
+}
+
+#[test]
+fn array_depth_limit() {
+    check_depth::<serde_json::Value>(&[11], 12);
+    check_depth::<IgnoredAny>(&[11], 12);
+    check_depth::<Vec<IgnoredAny>>(&[11], 12);
+}
+
+#[test]
+fn object_depth_limit() {
+    let prefix = &[13, 0x21, b'x'];
+
+    check_depth::<serde_json::Value>(prefix, 14);
+    check_depth::<IgnoredAny>(prefix, 14);
+    check_depth::<BTreeMap<String, IgnoredAny>>(prefix, 14);
+}
+
+#[test]
+fn nested_containers_and_exact_tuples() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Decimal(i64, i8);
+
+    let mut dict = Dict::new(0);
+    dict.add(1, b"x".to_vec());
+    let input = [
+        11, 13, 14, 13, 0x80, 11, 12, 0x21, b'y', 11, 11, 7, 42, 0x42, 12, 12, 14, 12,
     ];
 
-    for error in errors {
-        assert!(matches!(error.cause, Cause::Unsupported(_)));
-        assert_eq!(error.pos, Some(OFFSET));
+    let maps = read::<Vec<BTreeMap<&str, Vec<Decimal>>>>(&input, &dict).unwrap();
+    let pair = read::<(i64, i8)>(&input[10..15], &dict).unwrap();
+
+    assert!(maps[0].is_empty());
+    assert!(maps[1]["x"].is_empty());
+    assert_eq!(maps[1]["y"], [Decimal(-42, -2)]);
+    assert_eq!(pair, (-42, -2));
+    assert!(read::<Decimal>(&[11, 0x61, 12], &dict).is_err());
+    assert!(read::<(i64, i8)>(&[11, 0x61, 0x62, 0, 12], &dict).is_err());
+}
+
+#[test]
+fn fields_and_duplicates() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Record {
+        #[serde(rename = "x", alias = "y")]
+        required: bool,
+        #[serde(default)]
+        flag: bool,
+        z: Option<bool>,
     }
+
+    let mut dict = Dict::new(0);
+    dict.add(1, b"x".to_vec());
+    let nested = [
+        13, 0x20, 11, 13, 10, 0, 11, 1, 12, 14, 12, 0x21, b'y', 1, 14,
+    ];
+    let duplicate = [13, 0x80, 1, 0x21, b'x', 2, 14];
+
+    let record = read::<Record>(&nested, &dict).unwrap();
+    let null = read::<Record>(&[13, 10, 0, 1, 0x21, b'z', 0, 14], &dict).unwrap();
+    let map = read::<BTreeMap<&str, bool>>(&duplicate, &dict).unwrap();
+
+    assert_eq!(
+        record,
+        Record {
+            required: true,
+            flag: false,
+            z: None
+        }
+    );
+    assert_eq!(record, null);
+    assert!(!map["x"]);
+    assert!(read::<Record>(&duplicate, &dict).is_err());
+    assert!(read::<Record>(&[13, 14], &dict).is_err());
+    assert!(read::<Record>(&[13, 0x80, 0, 14], &dict).is_err());
+}
+
+#[test]
+fn external_variants() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    enum Event {
+        A,
+        B(bool),
+        C(bool, bool),
+        D { x: bool },
+    }
+
+    let mut dict = Dict::new(0);
+    dict.add(1, b"A".to_vec());
+
+    let a = read::<Event>(&[0x80], &dict).unwrap();
+    let b = read::<Event>(&[13, 0x21, b'B', 1, 14], &dict).unwrap();
+    let c = read::<Event>(&[13, 0x21, b'C', 11, 1, 2, 12, 14], &dict).unwrap();
+    let d = read::<Event>(&[13, 0x21, b'D', 13, 0x21, b'x', 1, 14, 14], &dict).unwrap();
+
+    assert_eq!(a, Event::A);
+    assert_eq!(b, Event::B(true));
+    assert_eq!(c, Event::C(true, false));
+    assert_eq!(d, Event::D { x: true });
+    for input in [
+        &[0x21, b'X'][..],
+        &[0x21, b'B'],
+        &[13, 14],
+        &[13, 0x21, b'B', 14],
+        &[13, 0x21, b'B', 1, 12],
+        &[13, 0x21, b'B', 1, 0x80, 0, 14],
+    ] {
+        assert!(read::<Event>(input, &dict).is_err());
+    }
+}
+
+#[test]
+fn buffered_timestamps() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Timestamp(u64);
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "k")]
+    enum Event {
+        A { t: Timestamp },
+    }
+
+    let dict = Dict::new(0);
+    let tag = &[0x21, b'k', 0x21, b'A'][..];
+    let time = [&[0x21, b't'][..], &fixed(Marker::Timestamp, u64::MAX)].concat();
+
+    for fields in [[tag, &time], [&time, tag]] {
+        let input = [&[13][..], fields[0], fields[1], &[14]].concat();
+
+        let event = read::<Event>(&input, &dict).unwrap();
+
+        assert_eq!(
+            event,
+            Event::A {
+                t: Timestamp(u64::MAX)
+            }
+        );
+    }
+}
+
+#[derive(Debug)]
+struct Early;
+
+impl<'de> Deserialize<'de> for Early {
+    fn deserialize<D: de::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for Early {
+    type Value = Self;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a container")
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, _: A) -> Result<Self, A::Error> {
+        Ok(self)
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let _ = map.next_key::<IgnoredAny>();
+        Ok(self)
+    }
+}
+
+#[test]
+fn early_and_ignored_values_are_validated() {
+    let dict = Dict::new(0);
+    let cases: &[(&[u8], usize)] = &[
+        (&[11, 14], 1),
+        (&[13, 12], 1),
+        (&[11, 13, 12, 14], 2),
+        (&[13, 0x20, 14], 2),
+        (&[13, 0x20], 2),
+        (&[11, 13, 0x20, 14, 12], 3),
+        (&[13, 0x20, 11, 0x80, 12, 14], 3),
+        (&[11, 13, 10, 1, 0, 14, 12], 2),
+        (&[13, 1, 0, 14], 1),
+        (&[11, 13, 1, 0, 14, 12], 2),
+        (&[11, 0], 2),
+        (&[13, 0x20, 0, 0x20, 14], 4),
+    ];
+
+    for &(input, pos) in cases {
+        let ignored = read::<IgnoredAny>(input, &dict).unwrap_err();
+        let early = read::<Early>(input, &dict).unwrap_err();
+        let full = read::<serde_json::Value>(input, &dict).unwrap_err();
+
+        for e in [ignored, early, full] {
+            assert!(matches!(e.cause, Cause::Format(_)), "{input:?}: {e}");
+            assert_eq!(e.pos, Some(OFFSET + pos));
+        }
+    }
+    assert!(read::<Early>(&[13, 0x20, 11, 13, 14, 12, 14], &dict).is_ok());
+}
+
+#[test]
+fn strict_keys() {
+    let mut dict = Dict::new(0);
+    dict.add(1, vec![255]);
+
+    for input in [
+        &[13, 0x80, 1, 14][..],
+        &[13, 0x21, 255, 1, 14],
+        &[13, 0x61, 1, 14],
+    ] {
+        let bytes = read::<BTreeMap<&[u8], bool>>(input, &dict);
+        let ignored = read::<IgnoredAny>(input, &dict);
+        let early = read::<Early>(input, &dict);
+
+        assert!(bytes.is_err());
+        assert!(ignored.is_err());
+        assert!(early.is_err());
+    }
+}
+
+#[derive(Debug)]
+struct Empty;
+
+impl<'de> Deserialize<'de> for Empty {
+    fn deserialize<D: de::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Ok(Self)
+    }
+}
+
+#[test]
+fn seeds_must_consume_a_value() {
+    let dict = Dict::new(0);
+
+    let element = read::<(Empty,)>(&[11, 1, 12], &dict).unwrap_err();
+    let value = read::<BTreeMap<&str, Empty>>(&[13, 0x20, 1, 14], &dict).unwrap_err();
+
+    assert_eq!(element.pos, Some(OFFSET + 1));
+    assert_eq!(value.pos, Some(OFFSET + 2));
 }
