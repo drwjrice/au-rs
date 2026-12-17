@@ -320,6 +320,27 @@ fn value_payload_len(len: usize) -> Result<usize, ParseError> {
         .ok_or_else(|| ParseError::new(format!("Value record length too small: {len}")))
 }
 
+/// Parse the body after the V tag. Callback handlers historically see the
+/// terminator too; only bounded consumers should slice out the payload.
+pub(crate) fn parse_value_record(
+    source: &mut BufferByteSource,
+    on_value: impl FnOnce(usize, usize, &mut BufferByteSource) -> Result<(), ParseError>,
+) -> Result<bool, ParseError> {
+    let backref = read_backref(source)?;
+    let len = read_varint(source)? as usize;
+    // `len` covers the value plus its 2-byte terminator (RecordEnd + '\n').
+    let value_len = value_payload_len(len)?;
+    let start_of_value = source.pos();
+    on_value(backref as usize, value_len, source)?;
+    term(source)?;
+    if source.pos() - start_of_value != len {
+        return Err(ParseError::new(
+            "could be a parse error, or internal error: value handler didn't skip value!",
+        ));
+    }
+    Ok(true)
+}
+
 /// Parse a record from the source
 pub fn parse_record<H: RecordHandler>(
     source: &mut BufferByteSource,
@@ -360,21 +381,9 @@ pub fn parse_record<H: RecordHandler>(
             term(source)?;
             Ok(false)
         }
-        b'V' => {
-            let backref = read_backref(source)?;
-            let len = read_varint(source)? as usize;
-            // `len` covers the value plus its 2-byte terminator (RecordEnd + '\n').
-            let value_len = value_payload_len(len)?;
-            let start_of_value = source.pos();
-            handler.on_value(backref as usize, value_len, source)?;
-            term(source)?;
-            if source.pos() - start_of_value != len {
-                return Err(ParseError::new(
-                    "could be a parse error, or internal error: value handler didn't skip value!",
-                ));
-            }
-            Ok(true)
-        }
+        b'V' => parse_value_record(source, |backref, len, source| {
+            handler.on_value(backref, len, source)
+        }),
         other => Err(ParseError::new(format!(
             "Unexpected character at start of record: 0x{other:02x}"
         ))),

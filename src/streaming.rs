@@ -27,6 +27,21 @@ use crate::record_handler::AuRecordHandler;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 
+#[cfg(test)]
+mod payload_tests;
+
+fn parse_with_scratch(
+    source: &mut BufferByteSource,
+    dictionary: &mut Dictionary,
+    scratch: &mut Vec<u8>,
+    handler: &mut impl ValueHandler,
+) -> Result<bool, ParseError> {
+    let mut records = AuRecordHandler::with_scratch(dictionary, handler, std::mem::take(scratch));
+    let result = parse_record(source, &mut records);
+    *scratch = records.into_scratch();
+    result
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordKind {
     Header,
@@ -262,10 +277,53 @@ impl StreamDecoder {
         &mut self,
         handler: &mut impl ValueHandler,
     ) -> Result<DecodeStatus, ParseError> {
+        self.next_record_with(|source, dictionary, scratch| {
+            parse_with_scratch(source, dictionary, scratch, handler)
+        })
+    }
+
+    #[cfg(test)]
+    fn next_bounded(
+        &mut self,
+        read: impl for<'de> FnOnce(
+            &mut BufferByteSource<'de>,
+            &'de crate::dictionary::Dict,
+        ) -> Result<(), ParseError>,
+    ) -> Result<DecodeStatus, ParseError> {
+        struct Metadata;
+        impl ValueHandler for Metadata {}
+
+        self.next_record_with(|source, dictionary, scratch| {
+            if source.peek() != Some(b'V') {
+                return parse_with_scratch(source, dictionary, scratch, &mut Metadata);
+            }
+            let offset = source.pos();
+            source.next_byte();
+            crate::decoder::parse_value_record(source, |backref, len, source| {
+                let dict = dictionary.find_dictionary_ref(offset, backref)?;
+                let start = source.pos();
+                let mut value = BufferByteSource::with_offset(source.read_bytes(len)?, start);
+                read(&mut value, dict)?;
+                if !value.remaining().is_empty() {
+                    return Err(ParseError::new("trailing bytes in value payload"));
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn next_record_with(
+        &mut self,
+        dispatch: impl FnOnce(
+            &mut BufferByteSource,
+            &mut Dictionary,
+            &mut Vec<u8>,
+        ) -> Result<bool, ParseError>,
+    ) -> Result<DecodeStatus, ParseError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        let result = self.decode_record(handler);
+        let result = self.decode_record(dispatch);
         if let Err(error) = &result {
             self.failure = Some(error.clone());
         }
@@ -274,7 +332,11 @@ impl StreamDecoder {
 
     fn decode_record(
         &mut self,
-        handler: &mut impl ValueHandler,
+        dispatch: impl FnOnce(
+            &mut BufferByteSource,
+            &mut Dictionary,
+            &mut Vec<u8>,
+        ) -> Result<bool, ParseError>,
     ) -> Result<DecodeStatus, ParseError> {
         let bytes = &self.input[self.cursor..self.end];
         let offset = self.position();
@@ -284,17 +346,12 @@ impl StreamDecoder {
             offset,
             #[cfg(test)]
             &mut self.entry_headers,
-        )? else {
+        )?
+        else {
             return Ok(DecodeStatus::NeedMore);
         };
         let mut source = BufferByteSource::with_offset(&bytes[..frame_len], offset);
-        let mut record_handler = AuRecordHandler::with_scratch(
-            &mut self.dictionary,
-            handler,
-            std::mem::take(&mut self.scratch),
-        );
-        let result = parse_record(&mut source, &mut record_handler);
-        self.scratch = record_handler.into_scratch();
+        let result = dispatch(&mut source, &mut self.dictionary, &mut self.scratch);
         // A short read inside a complete record cannot be repaired by appending.
         result.map_err(|error| ParseError::new(error.to_string()))?;
         if source.consumed() != frame_len {
