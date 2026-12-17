@@ -141,7 +141,7 @@ pub fn parse_value<H: ValueHandler>(
 
     // High bit set -> small dict ref
     if c & 0x80 != 0 {
-        handler.on_dict_ref(sov, (c & !0x80) as usize);
+        handler.on_dict_ref(sov, (c & !0x80) as usize)?;
         return Ok(());
     }
 
@@ -206,7 +206,7 @@ pub fn parse_value<H: ValueHandler>(
         }
         Ok(Marker::DictRef) => {
             let v = read_varint(source)? as usize;
-            handler.on_dict_ref(sov, v);
+            handler.on_dict_ref(sov, v)?;
         }
         Ok(Marker::String) => {
             parse_string_with_varint_len(source, sov, handler)?;
@@ -256,7 +256,7 @@ fn parse_key<H: ValueHandler>(
         .next_byte()
         .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of key"))?;
     if c & 0x80 != 0 {
-        handler.on_dict_ref(sov, (c & !0x80) as usize);
+        handler.on_dict_ref(sov, (c & !0x80) as usize)?;
         return Ok(());
     }
     let val = c & !0xe0;
@@ -267,7 +267,7 @@ fn parse_key<H: ValueHandler>(
     match Marker::try_from(c) {
         Ok(Marker::DictRef) => {
             let v = read_varint(source)? as usize;
-            handler.on_dict_ref(sov, v);
+            handler.on_dict_ref(sov, v)?;
         }
         Ok(Marker::String) => {
             parse_string_with_varint_len(source, sov, handler)?;
@@ -330,7 +330,7 @@ pub fn parse_record<H: RecordHandler>(
         }
         b'A' => {
             let backref = read_backref(source)?;
-            handler.on_dict_add_start(backref as usize);
+            handler.on_dict_add_start(backref as usize)?;
             loop {
                 match source.peek() {
                     Some(b) if b == Marker::RecordEnd as u8 => break,

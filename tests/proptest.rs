@@ -16,6 +16,7 @@ use au::byte_source::BufferByteSource;
 use au::decoder::parse_stream;
 use au::dictionary::Dictionary;
 use au::encoder::AuEncoder;
+use au::error::ParseError;
 use au::handler::ValueHandler;
 use au::record_handler::AuRecordHandler;
 use au::writer::AuWriter;
@@ -192,8 +193,8 @@ impl ValueHandler for RecordCollector {
         self.collect();
         self.inner.on_time(pos, nanos);
     }
-    fn on_dict_ref(&mut self, pos: usize, dict_idx: usize) {
-        self.inner.on_dict_ref(pos, dict_idx);
+    fn on_dict_ref(&mut self, pos: usize, dict_idx: usize) -> Result<(), ParseError> {
+        self.inner.on_dict_ref(pos, dict_idx)
     }
     fn on_string_start(&mut self, sov: usize, length: usize) {
         self.inner.on_string_start(sov, length);

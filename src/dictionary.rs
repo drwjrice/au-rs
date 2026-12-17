@@ -101,14 +101,7 @@ impl Dictionary {
         sor: usize,
         rel_dict_pos: usize,
     ) -> Result<&Dict, ParseError> {
-        let pos = Self::abs_pos(sor, rel_dict_pos)?;
-        if let Some(dict) = self.dictionaries.iter().rev().find(|d| d.includes(pos)) {
-            return Ok(dict);
-        }
-        Err(ParseError::new(format!(
-            "wrong backref: no dictionary includes absolute position = {pos}: \
-             start-of-record = {sor} relDictPos = {rel_dict_pos}"
-        )))
+        Ok(&self.dictionaries[self.find_slot(sor, rel_dict_pos)?])
     }
 
     pub fn find_dictionary(
@@ -116,9 +109,18 @@ impl Dictionary {
         sor: usize,
         rel_dict_pos: usize,
     ) -> Result<&mut Dict, ParseError> {
+        let slot = self.find_slot(sor, rel_dict_pos)?;
+        Ok(self.slot_mut(slot))
+    }
+
+    pub(crate) fn slot_mut(&mut self, slot: usize) -> &mut Dict {
+        &mut self.dictionaries[slot]
+    }
+
+    pub(crate) fn find_slot(&self, sor: usize, rel_dict_pos: usize) -> Result<usize, ParseError> {
         let pos = Self::abs_pos(sor, rel_dict_pos)?;
         if let Some(idx) = self.dictionaries.iter().rposition(|d| d.includes(pos)) {
-            return Ok(&mut self.dictionaries[idx]);
+            return Ok(idx);
         }
         Err(ParseError::new(format!(
             "wrong backref: no dictionary includes absolute position = {pos}: \

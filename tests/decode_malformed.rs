@@ -8,10 +8,12 @@
 mod common;
 
 use au::byte_source::BufferByteSource;
-use au::decoder::parse_stream;
+use au::decoder::{parse_stream, parse_value};
 use au::dictionary::Dictionary;
 use au::error::ParseError;
+use au::handler::{RecordHandler, ValueHandler};
 use au::record_handler::AuRecordHandler;
+use au::streaming::{DecodeStatus, RecordKind, StreamDecoder};
 use common::StringCollectingJsonHandler;
 
 /// Run the decoder over raw bytes without requiring a header, so a single
@@ -82,7 +84,6 @@ fn value_record_len_one_errors() {
 /// checked) as fragments. Found by the `parse_stream` fuzz target.
 #[test]
 fn string_start_with_huge_len_does_not_over_allocate() {
-    use au::handler::RecordHandler;
     let mut dictionary = Dictionary::new();
     let mut inner = StringCollectingJsonHandler::new();
     let mut rh = AuRecordHandler::new(&mut dictionary, &mut inner);
@@ -93,21 +94,122 @@ fn string_start_with_huge_len_does_not_over_allocate() {
     rh.on_string_end();
 }
 
-/// A well-formed 'V' record whose backref points before the start of the
-/// stream must not panic: the backref simply fails to resolve and the value
-/// bytes are skipped. (len = 2 -> zero value bytes, then the terminator.)
+#[derive(Default)]
+struct Events(String);
+
+impl ValueHandler for Events {
+    fn on_array_start(&mut self) {
+        self.0.push('[');
+    }
+    fn on_array_end(&mut self) {
+        self.0.push(']');
+    }
+    fn on_object_start(&mut self) {
+        self.0.push('{');
+    }
+    fn on_object_end(&mut self) {
+        self.0.push('}');
+    }
+    fn on_null(&mut self, _: usize) {
+        self.0.push('n');
+    }
+    fn on_string_start(&mut self, _: usize, _: usize) {
+        self.0.push('s');
+    }
+}
+
+fn check_failure(clears: usize, record: &[u8], reason: &str, prefix: &str) {
+    let mut bytes = b"Ca\x0f\n".repeat(clears);
+    bytes.extend_from_slice(record);
+    let mut dict = Dictionary::new();
+    let mut events = Events::default();
+    let mut handler = AuRecordHandler::new(&mut dict, &mut events);
+    let err = parse_stream(&mut BufferByteSource::new(&bytes), &mut handler, false).unwrap_err();
+    assert!(err.message().contains(reason), "{err}");
+    assert_eq!(events.0, prefix);
+
+    let mut decoder = StreamDecoder::new(128).unwrap();
+    decoder.feed(&bytes).unwrap();
+    let mut events = Events::default();
+    for _ in 0..clears {
+        assert_eq!(
+            decoder.next_record(&mut events).unwrap(),
+            DecodeStatus::Record(RecordKind::DictionaryClear)
+        );
+    }
+    for _ in 0..2 {
+        let failure = decoder.next_record(&mut events).unwrap_err();
+        assert_eq!(failure.message(), err.message());
+        assert_eq!(events.0, prefix);
+        assert_eq!(decoder.position(), clears * 4);
+    }
+}
+
 #[test]
-fn value_record_backref_before_start_does_not_panic() {
-    let bytes = [
-        b'V',
-        0xFF,
-        0xFF,
-        0xFF,
-        0xFF, // backref far beyond position 0
-        0x02, // varint len = 2 (value + terminator, zero value bytes)
-        0x0f, // Marker::RecordEnd
-        b'\n',
-    ];
-    // Either Ok or Err is acceptable; the point is that it returns rather than panicking.
-    let _ = parse(&bytes);
+fn unresolved_backrefs_fail_in_both_decoders() {
+    for (tag, tail) in [(b'V', b"\x03\0\x0f\n"), (b'A', b"!x\x0f\n")] {
+        let mut record = vec![tag, 0, 0, 0, 0];
+        record.extend_from_slice(tail);
+        check_failure(0, &record, "no dictionary", "");
+        record[1] = 8;
+        check_failure(1, &record, "exceeds start-of-record 4", "");
+        check_failure(2, &record, "start-of-record = 8", ""); // evicted
+    }
+}
+
+#[test]
+fn missing_indices_stop_callbacks_at_the_reference() {
+    for reference in [&b"\x81"[..], b"\x0a\x01"] {
+        for (before, after, events) in [
+            (&b""[..], &b""[..], ""),
+            (b"\x0d", b"\0\x0e", "{"),
+            (b"\x0b\0", b"\0\x0c", "[n"),
+        ] {
+            let payload = [before, reference, after, b"\x0f\n"].concat();
+            let mut record = vec![b'V', 4, 0, 0, 0, u8::try_from(payload.len()).unwrap()];
+            record.extend(payload);
+            let reason = format!("offset {}: Dictionary reference index 1", 10 + before.len());
+            check_failure(1, &record, &reason, events);
+        }
+    }
+}
+
+#[test]
+fn replayed_add_targets_only_the_referenced_generation_once() {
+    let mut dict = Dictionary::with_max_dicts(2);
+    dict.clear(0);
+    dict.clear(100);
+    let mut events = Events::default();
+    let mut handler = AuRecordHandler::new(&mut dict, &mut events);
+    for _ in 0..2 {
+        let mut source = BufferByteSource::with_offset(b"A\x04\0\0\0!x!y\x0f\n", 4);
+        parse_stream(&mut source, &mut handler, false).unwrap();
+    }
+    let old = dict.find_dictionary_ref(4, 4).unwrap();
+    assert_eq!(old.size(), 2);
+    assert_eq!((old.at(0).unwrap(), old.at(1).unwrap()), ("x", "y"));
+    assert_eq!(dict.find_dictionary_ref(100, 0).unwrap().size(), 0);
+}
+
+#[test]
+fn raw_handlers_receive_unresolved_references_and_can_skip_values() {
+    struct Raw(Vec<usize>);
+    impl RecordHandler for Raw {
+        fn on_dict_add_start(&mut self, rel: usize) -> Result<(), ParseError> {
+            self.0.push(rel);
+            Ok(())
+        }
+    }
+    impl ValueHandler for Raw {
+        fn on_dict_ref(&mut self, _: usize, idx: usize) -> Result<(), ParseError> {
+            self.0.push(idx);
+            Ok(())
+        }
+    }
+    let mut raw = Raw(Vec::new());
+    let mut records = BufferByteSource::new(b"V\0\0\0\0\x03\x81\x0f\nA\x04\0\0\0!x\x0f\n");
+    parse_stream(&mut records, &mut raw, false).unwrap();
+    let mut object = BufferByteSource::new(b"\x0d\x82\x0a\x03\x0e");
+    parse_value(&mut object, &mut raw, 0).unwrap();
+    assert_eq!(raw.0, [4, 2, 3]);
 }
