@@ -14,10 +14,10 @@
 use std::io::{self, Read};
 
 use crate::byte_source::BufferByteSource;
-use crate::decoder::parse_record;
+use crate::decoder::{FrameState, parse_record};
 use crate::dictionary::Dictionary;
 use crate::error::ParseError;
-use crate::handler::{RecordHandler, ValueHandler};
+use crate::handler::ValueHandler;
 use crate::record_handler::AuRecordHandler;
 
 #[cfg(feature = "tokio")]
@@ -37,9 +37,6 @@ pub enum DecodeStatus {
     Record(RecordKind),
     NeedMore,
 }
-
-struct Probe;
-impl RecordHandler for Probe {}
 
 pub struct StreamDecoder {
     // Length tracks initialized storage; only input[cursor..end] is pending.
@@ -270,25 +267,11 @@ impl StreamDecoder {
         handler: &mut impl ValueHandler,
     ) -> Result<DecodeStatus, ParseError> {
         let bytes = &self.input[self.cursor..self.end];
-        let Some(&tag) = bytes.first() else {
+        let Some(frame_len) = FrameState::Start.scan(bytes, self.max_pending, self.position())?
+        else {
             return Ok(DecodeStatus::NeedMore);
         };
-        let mut probe = BufferByteSource::with_offset(bytes, self.position());
-        match parse_record(&mut probe, &mut Probe) {
-            Ok(_) => {}
-            Err(error) if error.is_incomplete() => {
-                if bytes.len() == self.max_pending {
-                    return Err(ParseError::new(format!(
-                        "pending record exceeds {} bytes at offset {}",
-                        self.max_pending,
-                        self.position()
-                    )));
-                }
-                return Ok(DecodeStatus::NeedMore);
-            }
-            Err(error) => return Err(error),
-        }
-        let mut source = BufferByteSource::with_offset(&bytes[..probe.consumed()], self.position());
+        let mut source = BufferByteSource::with_offset(&bytes[..frame_len], self.position());
         let mut record_handler = AuRecordHandler::with_scratch(
             &mut self.dictionary,
             handler,
@@ -298,8 +281,11 @@ impl StreamDecoder {
         self.scratch = record_handler.into_scratch();
         // A short read inside a complete record cannot be repaired by appending.
         result.map_err(|error| ParseError::new(error.to_string()))?;
-        self.cursor += source.consumed();
-        let kind = match tag {
+        if source.consumed() != frame_len {
+            return Err(ParseError::new("record length does not match frame"));
+        }
+        self.cursor += frame_len;
+        let kind = match bytes[0] {
             b'H' => RecordKind::Header,
             b'C' => RecordKind::DictionaryClear,
             b'A' => RecordKind::DictionaryAdd,

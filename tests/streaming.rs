@@ -109,6 +109,99 @@ fn partial_value_has_no_callbacks_and_can_resume_after_finish() {
 }
 
 #[test]
+fn every_incomplete_frame_is_repeatable_and_exact_fit_succeeds() {
+    use RecordKind::*;
+
+    let mut add = b"A\x04\0\0\0\x22\x0f\n\x05\x80\x01".to_vec();
+    add.extend([b'x'; 128]);
+    add.extend(b"\x0f\n");
+
+    let frames: &[(RecordKind, &[u8])] = &[
+        (Header, b"HAU\x06\x81\0\x22ab\x0f\n"),
+        (DictionaryClear, b"C\x06\x81\0\x0f\n"),
+        (DictionaryAdd, &add),
+        (Value, b"V\x04\0\0\0\x04\x21x\x0f\n"),
+    ];
+
+    for &(kind, frame) in frames {
+        let mut decoder = StreamDecoder::new(frame.len()).unwrap();
+        let mut handler = StringCollectingJsonHandler::new();
+        decoder.feed(b"C\x61\x0f\n").unwrap();
+        assert_eq!(
+            decoder.next_record(&mut handler).unwrap(),
+            DecodeStatus::Record(DictionaryClear)
+        );
+
+        for (pending, byte) in frame.iter().enumerate() {
+            for _ in 0..2 {
+                assert_eq!(
+                    decoder.next_record(&mut handler).unwrap(),
+                    DecodeStatus::NeedMore
+                );
+                assert_eq!(decoder.position(), 4);
+                assert_eq!(decoder.pending(), pending);
+            }
+
+            assert_eq!(decoder.feed(std::slice::from_ref(byte)).unwrap(), 1);
+        }
+
+        assert_eq!(
+            decoder.next_record(&mut handler).unwrap(),
+            DecodeStatus::Record(kind)
+        );
+        assert_eq!(decoder.position(), 4 + frame.len());
+        decoder.finish().unwrap();
+    }
+}
+
+#[test]
+fn impossible_frames_fail_before_the_buffer_fills() {
+    let prefixes: &[(&[u8], usize)] = &[
+        (b"HAU\x61\x23", 9),
+        (b"HAU\x06", 7),
+        (b"C\x06", 4),
+        (b"A\0\0\0\0\x23", 10),
+        (b"V\0\0\0\0\x05", 10),
+        (b"V\0\0\0\0\x80\x01", 32),
+    ];
+
+    for &(prefix, limit) in prefixes {
+        let mut decoder = StreamDecoder::new(limit).unwrap();
+        let mut handler = StringCollectingJsonHandler::new();
+        decoder.feed(prefix).unwrap();
+
+        let error = decoder.next_record(&mut handler).unwrap_err();
+        assert!(error.message().contains("exceeds"));
+        assert!(decoder.pending() < limit);
+        assert!(decoder.feed(b"more").is_err());
+    }
+}
+
+#[test]
+fn malformed_prefixes_and_partial_terminators_are_terminal() {
+    let prefixes: &[&[u8]] = &[
+        b"HX",
+        b"HAU\x61\x05\x81\x80\x01",
+        b"C\x62",
+        b"C\x61!",
+        b"A\0\0\0\0\x0f!",
+        b"V\0\0\0\0\x01",
+        b"V\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+        b"V\0\0\0\0\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80",
+    ];
+
+    for prefix in prefixes {
+        let mut decoder = StreamDecoder::new(usize::MAX).unwrap();
+        let mut handler = StringCollectingJsonHandler::new();
+        decoder.feed(prefix).unwrap();
+
+        let error = decoder.next_record(&mut handler).unwrap_err();
+        assert!(!error.is_incomplete());
+        assert!(decoder.finish().is_err());
+    }
+}
+
+#[test]
 fn record_limit_is_enforced_without_overshoot() {
     let mut decoder = StreamDecoder::new(16).unwrap();
     // A string in a dictionary-add much larger than the allowed pending record.

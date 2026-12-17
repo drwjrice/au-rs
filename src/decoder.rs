@@ -5,6 +5,9 @@ use crate::common::{
 use crate::error::ParseError;
 use crate::handler::{RecordHandler, ValueHandler};
 
+mod frame;
+pub(crate) use frame::FrameState;
+
 const MAX_DEPTH: usize = 2048;
 
 fn expect(source: &mut BufferByteSource, expected: u8) -> Result<(), ParseError> {
@@ -34,33 +37,46 @@ fn read_double(source: &mut BufferByteSource) -> Result<f64, ParseError> {
     Ok(f64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
+#[inline]
 fn read_varint(source: &mut BufferByteSource) -> Result<u64, ParseError> {
+    varint_prefix(source)?.ok_or_else(|| ParseError::incomplete("Unexpected end of file"))
+}
+
+#[inline]
+fn varint_prefix(source: &mut BufferByteSource) -> Result<Option<u64>, ParseError> {
     let mut shift = 0u32;
     let mut result: u64 = 0;
     loop {
         if shift >= 64 {
             return Err(ParseError::new("Bad varint encoding"));
         }
-        let i = source
-            .next_byte()
-            .ok_or_else(|| ParseError::incomplete("Unexpected end of file"))?;
+        let Some(i) = source.next_byte() else {
+            return Ok(None);
+        };
         result |= ((i & 0x7f) as u64) << shift;
         shift += 7;
         if (i & 0x80) == 0 {
             break;
         }
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 fn parse_format_version(source: &mut BufferByteSource) -> Result<u64, ParseError> {
     let c = source
         .next_byte()
         .ok_or_else(|| ParseError::incomplete("Expected version number, got EOF"))?;
+    version_prefix(source, c)?.ok_or_else(|| ParseError::incomplete("Unexpected end of file"))
+}
+
+fn version_prefix(source: &mut BufferByteSource, c: u8) -> Result<Option<u64>, ParseError> {
     let version = if (c & !0x1f) == SMALL_INT_POSITIVE {
         (c & 0x1f) as u64
     } else if c == Marker::Varint as u8 {
-        read_varint(source)?
+        let Some(version) = varint_prefix(source)? else {
+            return Ok(None);
+        };
+        version
     } else {
         return Err(ParseError::new("Expected version number"));
     };
@@ -70,7 +86,7 @@ fn parse_format_version(source: &mut BufferByteSource) -> Result<u64, ParseError
             "Bad format version: expected {AU_FORMAT_VERSION}, got {version}"
         )));
     }
-    Ok(version)
+    Ok(Some(version))
 }
 
 fn parse_string_data<H: ValueHandler>(
@@ -97,10 +113,14 @@ fn parse_string_with_varint_len<H: ValueHandler>(
 
 /// Parse the length of a full string from the tag byte already read.
 fn parse_string_length(source: &mut BufferByteSource, tag: u8) -> Result<usize, ParseError> {
+    string_prefix(source, tag)?.ok_or_else(|| ParseError::incomplete("Unexpected end of file"))
+}
+
+fn string_prefix(source: &mut BufferByteSource, tag: u8) -> Result<Option<usize>, ParseError> {
     if (tag & !0x1f) == 0x20 {
-        Ok((tag & 0x1f) as usize)
+        Ok(Some((tag & 0x1f) as usize))
     } else if tag == Marker::String as u8 {
-        Ok(read_varint(source)? as usize)
+        Ok(varint_prefix(source)?.map(|len| len as usize))
     } else {
         Err(ParseError::new(format!(
             "Expected a string, got 0x{tag:02x}"
@@ -302,6 +322,11 @@ fn parse_full_string_to_string(
     Ok(String::from_utf8_lossy(data).into_owned())
 }
 
+fn value_payload_len(len: usize) -> Result<usize, ParseError> {
+    len.checked_sub(2)
+        .ok_or_else(|| ParseError::new(format!("Value record length too small: {len}")))
+}
+
 /// Parse a record from the source
 pub fn parse_record<H: RecordHandler>(
     source: &mut BufferByteSource,
@@ -346,9 +371,7 @@ pub fn parse_record<H: RecordHandler>(
             let backref = read_backref(source)?;
             let len = read_varint(source)? as usize;
             // `len` covers the value plus its 2-byte terminator (RecordEnd + '\n').
-            let value_len = len
-                .checked_sub(2)
-                .ok_or_else(|| ParseError::new(format!("Value record length too small: {len}")))?;
+            let value_len = value_payload_len(len)?;
             let start_of_value = source.pos();
             handler.on_value(backref as usize, value_len, source)?;
             term(source)?;
