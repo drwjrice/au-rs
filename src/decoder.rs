@@ -5,6 +5,8 @@ use crate::common::{
 use crate::error::ParseError;
 use crate::handler::{RecordHandler, ValueHandler};
 
+#[cfg(feature = "serde")]
+mod de;
 mod frame;
 pub(crate) use frame::FrameState;
 
