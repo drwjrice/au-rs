@@ -236,6 +236,39 @@ fn inline_and_interned_keys_and_values_preserve_bytes() {
 }
 
 #[test]
+fn rejected_reference_stops_after_its_operand() {
+    struct Reject(Vec<(&'static str, usize, usize)>);
+    impl ValueHandler for Reject {
+        fn on_string_start(&mut self, pos: usize, len: usize) {
+            self.0.push(("string", pos, len));
+        }
+        fn on_dict_ref(&mut self, pos: usize, idx: usize) -> Result<(), ParseError> {
+            self.0.push(("ref", pos, idx));
+            Err(ParseError::new("rejected"))
+        }
+    }
+
+    // Reject a long reference as a value, then a short reference as a key.
+    for (bytes, expected, stop) in [
+        (
+            &b"\x0d\x05\x01k\x0a\x81\x01!x!y\x0e"[..],
+            &[("string", 41, 1), ("ref", 44, 129)][..],
+            47,
+        ),
+        (b"\x0d\x82!v\x0e", &[("ref", 41, 2)], 42),
+    ] {
+        let mut source = BufferByteSource::with_offset(bytes, 40);
+        let mut handler = Reject(Vec::new());
+
+        let err = parse_value(&mut source, &mut handler, 0).unwrap_err();
+
+        assert_eq!(err.message(), "rejected");
+        assert_eq!(handler.0, expected);
+        assert_eq!(source.pos(), stop);
+    }
+}
+
+#[test]
 fn raw_handlers_receive_unresolved_references_and_can_skip_values() {
     struct Raw(Vec<usize>);
     impl RecordHandler for Raw {

@@ -102,13 +102,17 @@ fn parse_string_data<H: ValueHandler>(
     Ok(())
 }
 
-fn parse_string_with_varint_len<H: ValueHandler>(
-    source: &mut BufferByteSource,
-    pos: usize,
-    handler: &mut H,
-) -> Result<(), ParseError> {
-    let len = read_varint(source)? as usize;
-    parse_string_data(source, pos, len, handler)
+fn small_dict_ref(tag: u8) -> Option<usize> {
+    (tag & 0x80 != 0).then_some((tag & 0x7f) as usize)
+}
+
+fn inline_string_len(tag: u8) -> Option<usize> {
+    (tag & !0x1f == 0x20).then_some((tag & 0x1f) as usize)
+}
+
+// Long strings and dictionary references both carry a varint operand.
+fn read_string_operand(source: &mut BufferByteSource) -> Result<usize, ParseError> {
+    Ok(read_varint(source)? as usize)
 }
 
 /// Parse the length of a full string from the tag byte already read.
@@ -117,8 +121,8 @@ fn parse_string_length(source: &mut BufferByteSource, tag: u8) -> Result<usize, 
 }
 
 fn string_prefix(source: &mut BufferByteSource, tag: u8) -> Result<Option<usize>, ParseError> {
-    if (tag & !0x1f) == 0x20 {
-        Ok(Some((tag & 0x1f) as usize))
+    if let Some(len) = inline_string_len(tag) {
+        Ok(Some(len))
     } else if tag == Marker::String as u8 {
         Ok(varint_prefix(source)?.map(|len| len as usize))
     } else {
@@ -159,10 +163,8 @@ pub fn parse_value<H: ValueHandler>(
         .next_byte()
         .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of value"))?;
 
-    // High bit set -> small dict ref
-    if c & 0x80 != 0 {
-        handler.on_dict_ref(sov, (c & !0x80) as usize)?;
-        return Ok(());
+    if let Some(idx) = small_dict_ref(c) {
+        return handler.on_dict_ref(sov, idx);
     }
 
     let val = c & !0xe0;
@@ -176,10 +178,8 @@ pub fn parse_value<H: ValueHandler>(
         }
         return Ok(());
     }
-    if c & 0x20 != 0 {
-        // Inline string
-        parse_string_data(source, sov, val as usize, handler)?;
-        return Ok(());
+    if let Some(len) = inline_string_len(c) {
+        return parse_string_data(source, sov, len, handler);
     }
 
     match Marker::try_from(c) {
@@ -224,12 +224,10 @@ pub fn parse_value<H: ValueHandler>(
             let v = read_le_u64(source)?;
             handler.on_time(sov, v);
         }
-        Ok(Marker::DictRef) => {
-            let v = read_varint(source)? as usize;
-            handler.on_dict_ref(sov, v)?;
-        }
+        Ok(Marker::DictRef) => handler.on_dict_ref(sov, read_string_operand(source)?)?,
         Ok(Marker::String) => {
-            parse_string_with_varint_len(source, sov, handler)?;
+            let len = read_string_operand(source)?;
+            parse_string_data(source, sov, len, handler)?;
         }
         Ok(Marker::ArrayStart) => {
             handler.on_array_start();
@@ -275,22 +273,17 @@ fn parse_key<H: ValueHandler>(
     let c = source
         .next_byte()
         .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of key"))?;
-    if c & 0x80 != 0 {
-        handler.on_dict_ref(sov, (c & !0x80) as usize)?;
-        return Ok(());
+    if let Some(idx) = small_dict_ref(c) {
+        return handler.on_dict_ref(sov, idx);
     }
-    let val = c & !0xe0;
-    if (c & !0x1f) == 0x20 {
-        parse_string_data(source, sov, val as usize, handler)?;
-        return Ok(());
+    if let Some(len) = inline_string_len(c) {
+        return parse_string_data(source, sov, len, handler);
     }
     match Marker::try_from(c) {
-        Ok(Marker::DictRef) => {
-            let v = read_varint(source)? as usize;
-            handler.on_dict_ref(sov, v)?;
-        }
+        Ok(Marker::DictRef) => handler.on_dict_ref(sov, read_string_operand(source)?)?,
         Ok(Marker::String) => {
-            parse_string_with_varint_len(source, sov, handler)?;
+            let len = read_string_operand(source)?;
+            parse_string_data(source, sov, len, handler)?;
         }
         _ => {
             return Err(ParseError::new(format!(
