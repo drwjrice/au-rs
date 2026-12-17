@@ -34,7 +34,7 @@ fn dictionary(entries: usize) -> Vec<u8> {
     data
 }
 
-fn encode(records: usize, write: impl Fn(&mut AuWriter, usize)) -> Vec<u8> {
+pub(super) fn encode(records: usize, write: impl Fn(&mut AuWriter, usize)) -> Vec<u8> {
     let mut enc = AuEncoder::new();
     let mut data = Vec::new();
     for i in 0..records {
@@ -54,7 +54,7 @@ fn encode(records: usize, write: impl Fn(&mut AuWriter, usize)) -> Vec<u8> {
 }
 
 #[derive(Default)]
-struct Checksum(u64);
+pub(super) struct Checksum(pub(super) u64);
 
 impl ValueHandler for Checksum {
     fn on_string_fragment(&mut self, bytes: &[u8]) {
