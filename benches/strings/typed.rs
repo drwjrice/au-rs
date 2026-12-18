@@ -3,6 +3,8 @@ use au::streaming::Step;
 use criterion::{BenchmarkGroup, measurement::WallTime};
 use serde::{Deserialize, de::DeserializeOwned};
 
+mod dispatch;
+
 #[derive(Debug, Deserialize, PartialEq)]
 struct Batch {
     sequence: u64,
@@ -168,4 +170,5 @@ pub(super) fn bench(c: &mut Criterion, batch: &[u8], expected: Vec<Value>) {
         case(&mut group, &id("inspect_then_full"), &late, &full, inspect);
         case(&mut group, &id("direct_full"), &late, &full, direct);
     }
+    dispatch::bench(&mut group);
 }
