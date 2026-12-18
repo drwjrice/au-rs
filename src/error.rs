@@ -96,6 +96,10 @@ pub struct DecodeError {
 
 #[cfg(feature = "serde")]
 impl DecodeError {
+    pub(crate) fn into_parse(self) -> ParseError {
+        ParseError::new(self.message).located(self.position, self.kind)
+    }
+
     pub(crate) fn from_parse(error: ParseError, start: usize) -> Self {
         let (position, kind) = error.location.unwrap_or((start, DecodeErrorKind::Format));
         Self {

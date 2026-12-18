@@ -71,6 +71,41 @@ pub enum Step<T> {
     NeedMore,
 }
 
+/// A bounded AU payload lent by [`StreamDecoder::next_scoped`].
+#[cfg(feature = "serde")]
+pub struct Value<'de> {
+    source: BufferByteSource<'de>,
+    dict: &'de crate::dictionary::Dict,
+    validation: Validation,
+}
+
+#[cfg(feature = "serde")]
+enum Validation {
+    Unread,
+    Valid,
+    Failed(DecodeError),
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Value<'de> {
+    /// Decode from the beginning. Inline and dictionary borrows remain valid
+    /// across subsequent passes. After an error all calls return that error.
+    pub fn deserialize<T: serde::Deserialize<'de>>(&mut self) -> Result<T, DecodeError> {
+        if let Validation::Failed(error) = &self.validation {
+            return Err(error.clone());
+        }
+        let start = self.source.pos();
+        let source = BufferByteSource::with_offset(self.source.remaining(), start);
+        let result = crate::decoder::deserialize(source, self.dict)
+            .map_err(|error| DecodeError::from_parse(error, start));
+        self.validation = match &result {
+            Ok(_) => Validation::Valid,
+            Err(error) => Validation::Failed(error.clone()),
+        };
+        result
+    }
+}
+
 pub struct StreamDecoder {
     // Length tracks initialized storage; only input[cursor..end] is pending.
     input: Vec<u8>,
@@ -294,7 +329,7 @@ impl StreamDecoder {
 
     /// Decode one record, returning an owned value only after full validation.
     /// Drain to [`Step::NeedMore`] before refilling or checking [`Self::finish`].
-    /// Errors latch for both APIs and leave the cursor at the failed record.
+    /// Errors latch across APIs and leave the cursor at the failed record.
     /// Side effects of custom visitors cannot be rolled back.
     ///
     /// ```
@@ -311,10 +346,77 @@ impl StreamDecoder {
     pub fn next_deserialized<T: serde::de::DeserializeOwned>(
         &mut self,
     ) -> Result<Step<T>, DecodeError> {
+        self.next_typed(|source, dict| crate::decoder::deserialize(source, dict))
+    }
+
+    /// Inspect one complete value, or return a metadata step or `NeedMore`
+    /// without calling `inspect`. Each successful pass validates the entire
+    /// payload. An untouched value is validated with [`serde::de::IgnoredAny`].
+    /// The first decode error latches even if `inspect` suppresses it.
+    /// Stage side effects until the step succeeds, including the terminator.
+    ///
+    /// ```
+    /// use au::streaming::{Step, StreamDecoder};
+    /// let mut decoder = StreamDecoder::new(1024)?;
+    /// decoder.feed(b"C\x61\x0f\nV\x04\0\0\0\x04\x21x\x0f\n")?;
+    /// assert_eq!(decoder.next_scoped(|_| Ok(()))?, Step::DictionaryClear);
+    /// let step = decoder.next_scoped(|v| Ok(v.deserialize::<&str>()? == "x"))?;
+    /// assert_eq!(step, Step::Value(true));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// Borrowed data cannot escape the scope:
+    /// ```compile_fail
+    /// use au::streaming::StreamDecoder;
+    /// let mut decoder = StreamDecoder::new(1024).unwrap();
+    /// let escaped = decoder.next_scoped(|v| v.deserialize::<&str>());
+    /// ```
+    ///
+    /// The decoder cannot be refilled during inspection:
+    /// ```compile_fail
+    /// use au::streaming::StreamDecoder;
+    /// let mut decoder = StreamDecoder::new(1024).unwrap();
+    /// let step = decoder.next_scoped(|v| {
+    ///     let text = v.deserialize::<&str>()?;
+    ///     decoder.feed(b"more").unwrap();
+    ///     Ok(text.len())
+    /// });
+    /// ```
+    #[cfg(feature = "serde")]
+    pub fn next_scoped<R>(
+        &mut self,
+        inspect: impl for<'de> FnOnce(&mut Value<'de>) -> Result<R, DecodeError>,
+    ) -> Result<Step<R>, DecodeError> {
+        self.next_typed(|source, dict| {
+            let mut payload = Value {
+                source,
+                dict,
+                validation: Validation::Unread,
+            };
+            let result = inspect(&mut payload);
+            if let Validation::Failed(error) = payload.validation {
+                return Err(error.into_parse());
+            }
+            let result = result.map_err(DecodeError::into_parse)?;
+            if let Validation::Unread = payload.validation {
+                crate::decoder::deserialize::<serde::de::IgnoredAny>(payload.source, dict)?;
+            }
+            Ok(result)
+        })
+    }
+
+    #[cfg(feature = "serde")]
+    fn next_typed<R>(
+        &mut self,
+        read: impl for<'de> FnOnce(
+            BufferByteSource<'de>,
+            &'de crate::dictionary::Dict,
+        ) -> Result<R, ParseError>,
+    ) -> Result<Step<R>, DecodeError> {
         let mut value = None;
         let status = self
             .dispatch_bounded(|source, dict| {
-                value = Some(crate::decoder::deserialize(source, dict)?);
+                value = Some(read(source, dict)?);
                 Ok(())
             })
             .map_err(|error| DecodeError::from_parse(error, self.position()))?;

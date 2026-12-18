@@ -1,6 +1,6 @@
 # AU v1 typed decoding
 
-**Synchronous owned decoding is available. Scoped and async APIs are proposed.** The non-default `serde`
+**Synchronous owned and scoped decoding are available. Async APIs are proposed.** The non-default `serde`
 feature enables Serde 1 independently of `tokio`. Derives and JSON comparisons
 are dev-only. Typed decoding reuses the callback readers' framing,
 dictionary and refill logic. A future serializer will use the same AU v1 wire
@@ -8,14 +8,13 @@ format as the manual writer.
 
 ## One record per step
 
-`au::streaming::{StreamDecoder, Step}` with `serde`:
+`au::streaming::{StreamDecoder, Step, Value}` with `serde`:
 
 ```rust
 enum Step<T> { Header, DictionaryClear, DictionaryAdd, Value(T), NeedMore }
 
 fn next_deserialized<T: DeserializeOwned>(&mut self) -> Result<Step<T>, DecodeError>;
-// Proposed:
-fn next_scoped<R>(&mut self, inspect: impl for<'de> FnOnce(Value<'de>)
+fn next_scoped<R>(&mut self, inspect: impl for<'de> FnOnce(&mut Value<'de>)
     -> Result<R, DecodeError>) -> Result<Step<R>, DecodeError>;
 ```
 
@@ -41,9 +40,11 @@ loop {
 ```
 
 The higher-ranked closure runs only for a complete value frame. Its handle
-offers `deserialize<T: Deserialize<'de>>(&self)` from the start of the same
-bounded payload. Borrow inline or dictionary data inside the scope; `R` cannot
-retain those borrows. Targets and Serde buffering may still allocate.
+offers `deserialize<T: Deserialize<'de>>(&mut self)` from the start of the same
+bounded payload. Inline and dictionary borrows survive subsequent passes, but
+`R` cannot retain them. Targets and Serde buffering may still allocate. A
+successful decode needs no extra validation pass. An untouched value is checked
+with `IgnoredAny`. Suppressing a decode error cannot make the step succeed.
 
 ```rust
 #[derive(serde::Deserialize)]
@@ -60,7 +61,7 @@ let step = decoder.next_scoped(|value| {
 })?;
 ```
 
-`AsyncReader` (`serde` + `tokio`) handles refills. These are alternative calls:
+The proposed typed `AsyncReader` APIs (`serde` + `tokio`) handle refills:
 
 ```rust
 // Owned
