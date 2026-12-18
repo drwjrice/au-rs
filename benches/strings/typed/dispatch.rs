@@ -3,13 +3,15 @@ use super::*;
 mod checks;
 mod manual;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 enum Root {
     Note { timestamp: u64, text: String },
     Collection { timestamp: u64, items: Vec<Child> },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 enum Child {
     Text {
         text: String,
@@ -101,9 +103,14 @@ fn fixture(roots: usize, width: usize) -> (Vec<u8>, Vec<Root>) {
     (data, expected)
 }
 
+fn derived(data: &[u8]) -> Option<Output<Root>> {
+    try_drain(data, |d| d.next_deserialized().ok())
+}
+
 pub(super) fn bench(group: &mut BenchmarkGroup<'_, WallTime>) {
     checks::validate(manual::decode);
-    checks::reject_late_tags(manual::decode);
+    checks::validate(derived);
+    checks::late_tags();
     // Contrast frequent root dispatch with child dispatch in one large collection.
     for (shape, roots, width) in [("small", 1024, 8), ("large", 1, 8192)] {
         let (data, expected) = fixture(roots, width);
@@ -113,6 +120,13 @@ pub(super) fn bench(group: &mut BenchmarkGroup<'_, WallTime>) {
             &data,
             &expected,
             |input| manual::decode(input).unwrap(),
+        );
+        case(
+            group,
+            &format!("dispatch/{shape}/derive"),
+            &data,
+            &expected,
+            |input| derived(input).unwrap(),
         );
     }
 }

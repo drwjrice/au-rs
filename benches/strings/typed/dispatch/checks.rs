@@ -134,15 +134,30 @@ pub(super) fn validate(decode: impl Fn(&[u8]) -> Option<Output<Root>>) {
     reject(valid[..valid.len() - 1].to_vec());
 }
 
-pub(super) fn reject_late_tags(decode: impl Fn(&[u8]) -> Option<Output<Root>>) {
-    let reject = |data: Vec<u8>| assert!(decode(&data).is_none(), "accepted {data:?}");
-    reject(root(|w| {
-        w.kv_u64("timestamp", 1);
-        w.kv_str("text", "ok");
-        kind(w, "note");
-    }));
-    reject(child(|w| {
-        w.kv_str("text", "ok");
-        kind(w, "text");
-    }));
+pub(super) fn late_tags() {
+    let check = |data: Vec<u8>, expected: Root| {
+        assert!(manual::decode(&data).is_none());
+        assert_eq!(derived(&data), Some((vec![expected], data.len())));
+    };
+    check(
+        root(|w| {
+            w.kv_u64("timestamp", 1);
+            w.kv_str("text", "ok");
+            kind(w, "note");
+        }),
+        Root::Note {
+            timestamp: 1,
+            text: "ok".into(),
+        },
+    );
+    check(
+        child(|w| {
+            w.kv_str("text", "ok");
+            kind(w, "text");
+        }),
+        Root::Collection {
+            timestamp: u64::MAX,
+            items: vec![Child::Text { text: "ok".into() }],
+        },
+    );
 }

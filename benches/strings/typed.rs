@@ -42,22 +42,29 @@ fn via_json(data: &[u8]) -> Output<Batch> {
     (batches.collect::<Result<_, _>>().unwrap(), end)
 }
 
-fn drain<T>(mut data: &[u8], next: impl Fn(&mut StreamDecoder) -> Step<T>) -> Output<T> {
-    let mut decoder = StreamDecoder::new(4 << 20).unwrap();
+fn try_drain<T>(
+    mut data: &[u8],
+    next: impl Fn(&mut StreamDecoder) -> Option<Step<T>>,
+) -> Option<Output<T>> {
+    let mut decoder = StreamDecoder::new(4 << 20).ok()?;
     let mut values = Vec::new();
     loop {
-        match next(&mut decoder) {
+        match next(&mut decoder)? {
             Step::Value(value) => values.push(value),
             Step::NeedMore => {
-                if decoder.read_from(&mut data, 64 << 10).unwrap() == 0 {
+                if decoder.read_from(&mut data, 64 << 10).ok()? == 0 {
                     break;
                 }
             }
             Step::Header | Step::DictionaryClear | Step::DictionaryAdd => (),
         }
     }
-    decoder.finish().unwrap();
-    (values, decoder.position())
+    decoder.finish().ok()?;
+    Some((values, decoder.position()))
+}
+
+fn drain<T>(data: &[u8], next: impl Fn(&mut StreamDecoder) -> Step<T>) -> Output<T> {
+    try_drain(data, |d| Some(next(d))).unwrap()
 }
 
 fn direct<T: DeserializeOwned>(data: &[u8]) -> Output<T> {
