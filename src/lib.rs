@@ -10,4 +10,7 @@ pub mod magic;
 pub mod record_handler;
 pub mod streaming;
 pub mod string_intern;
+mod timestamp;
 pub mod writer;
+
+pub use timestamp::Timestamp;

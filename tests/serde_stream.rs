@@ -1,5 +1,6 @@
 #![cfg(feature = "serde")]
 
+use au::Timestamp;
 use au::error::DecodeErrorKind::{self, Data, Format, Limit};
 use au::handler::ValueHandler;
 use au::streaming::{DecodeStatus, RecordKind, Step, StreamDecoder};
@@ -68,6 +69,158 @@ fn framed(payload: &[u8]) -> StreamDecoder {
         Step::DictionaryClear
     );
     decoder
+}
+
+const TIME: &[u8] = b"\x04\x2a\0\0\0\0\0\0\0";
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct Timed {
+    t: Timestamp,
+}
+
+#[test]
+fn native_timestamps_in_fields_options_and_sequences() {
+    let max = [b"\x0d!t\x04".as_slice(), &[255; 8], b"\x0e"].concat();
+    let array = [b"\x0b\0".as_slice(), TIME, b"\x0c"].concat();
+
+    let event = framed(&max).next_deserialized::<Timed>().unwrap();
+    let times = framed(&array)
+        .next_scoped(|v| v.deserialize::<Vec<Option<Timestamp>>>())
+        .unwrap();
+
+    assert_eq!(
+        event,
+        Step::Value(Timed {
+            t: Timestamp::from_nanos(u64::MAX)
+        })
+    );
+    assert_eq!(
+        times,
+        Step::Value(vec![None, Some(Timestamp::from_nanos(42))])
+    );
+}
+
+#[test]
+fn timestamp_rejects_other_types_at_the_marker() {
+    for value in [
+        b"\x61".as_slice(),
+        b"\x41",
+        b"\x06\x2a",
+        b"\x07\0",
+        b"\x08\x2a\0\0\0\0\0\0\0",
+        b"\x09\0\0\0\0\0\0\0\0",
+        b"\x03\0\0\0\0\0\0\0\0",
+        b"\0",
+        b"\x01",
+        b"!x",
+        b"\x0b\x0c",
+        b"\x0d\x0e",
+    ] {
+        let payload = [b"\x0d!t".as_slice(), value, b"\x0e"].concat();
+
+        let error = framed(&payload).next_deserialized::<Timed>().unwrap_err();
+
+        assert_eq!(
+            (error.kind(), error.position()),
+            (Data, CLEAR.len() + 6 + 3)
+        );
+        assert!(error.message().contains("native AU timestamp"));
+    }
+}
+
+#[test]
+fn timestamp_preserves_format_errors() {
+    for (payload, offset) in [
+        (b"\x10".as_slice(), 0),
+        (b"\x0e", 0),
+        (&TIME[..8], 8),
+        (b"\x08", 1),
+    ] {
+        let mut decoder = framed(payload);
+
+        let error = decoder.next_deserialized::<Timestamp>().unwrap_err();
+
+        assert_eq!(
+            (error.kind(), error.position()),
+            (Format, CLEAR.len() + 6 + offset)
+        );
+    }
+}
+
+#[test]
+fn timestamp_failure_survives_a_custom_target_suppressing_it() {
+    #[derive(Debug)]
+    struct Suppress;
+    impl<'de> Deserialize<'de> for Suppress {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            let _ = Timestamp::deserialize(de);
+            Ok(Self)
+        }
+    }
+    let mut decoder = framed(b"\x61");
+
+    let error = decoder.next_deserialized::<Suppress>().unwrap_err();
+    let repeated = decoder.next_deserialized::<u64>().unwrap_err();
+
+    assert_eq!(error.kind(), Data);
+    assert_eq!(repeated, error);
+}
+
+#[test]
+fn inline_dispatch_preserves_native_marker_before_and_after_tag() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    enum Event {
+        A { t: Timestamp },
+    }
+    let tag = b"$kind!A".as_slice();
+    for value in [TIME, b"\x06\x2a"] {
+        let field = [b"!t".as_slice(), value].concat();
+        for (first, second) in [(tag, field.as_slice()), (field.as_slice(), tag)] {
+            let payload = [b"\x0d".as_slice(), first, second, b"\x0e"].concat();
+            let mut decoder = framed(&payload).with_enum_tag("kind");
+
+            let result = decoder.next_deserialized::<Event>();
+
+            if value == TIME {
+                let t = Timestamp::from_nanos(42);
+                assert_eq!(result.unwrap(), Step::Value(Event::A { t }));
+            } else {
+                assert_eq!(result.unwrap_err().kind(), Data);
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_without_the_native_marker_fails_closed() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "kind")]
+    enum Internal {
+        A { t: Timestamp },
+    }
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(untagged)]
+    enum Untagged {
+        A(Timed),
+    }
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Flat {
+        #[serde(flatten)]
+        inner: Timed,
+    }
+
+    for value in [TIME, b"\x06\x2a"] {
+        let payload = [b"\x0d$kind!A!t".as_slice(), value, b"\x0e"].concat();
+
+        let internal = framed(&payload).next_deserialized::<Internal>();
+        let untagged = framed(&payload).next_deserialized::<Untagged>();
+        let flat = framed(&payload).next_deserialized::<Flat>();
+
+        assert_eq!(internal.unwrap_err().kind(), Data);
+        assert_eq!(untagged.unwrap_err().kind(), Data);
+        assert_eq!(flat.unwrap_err().kind(), Data);
+    }
+    assert!(serde_json::from_str::<Timestamp>("42").is_err());
 }
 
 #[derive(Debug, Deserialize, PartialEq)]

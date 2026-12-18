@@ -14,26 +14,30 @@ own runtime. Both features are optional; `tokio` alone enables async callbacks.
 
 ## Read a stream
 
-This program writes one AU object shaped like `{"kind":"Note","text":"hello"}`
-and reads it back. `with_enum_tag("kind")` tells the decoder which field names
+This program writes a `Note` with a native timestamp and reads it back.
+`with_enum_tag("kind")` tells the decoder which field names
 the variant. Use an ordinary derived enum **without `#[serde(tag)]`**.
 
 ```rust
 use au::encoder::AuEncoder;
 use au::streaming::{Step, StreamDecoder};
+use au::Timestamp;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 enum Event {
-    Note { text: String },
+    Note { timestamp: Timestamp, text: String },
     Group { items: Vec<Event> },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
+    let time = Timestamp::from_nanos(1_800_000_000_123_456_789);
     AuEncoder::new().encode(
         |w| {
             w.map(|w| {
+                w.key("timestamp");
+                w.nanos(time.as_nanos());
                 w.kv_str("kind", "Note");
                 w.kv_str("text", "hello");
             });
@@ -49,7 +53,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut decoder = StreamDecoder::new(16 << 20)?.with_enum_tag("kind");
     loop {
         match decoder.next_deserialized::<Event>()? {
-            Step::Value(event) => println!("{event:?}"),
+            Step::Value(Event::Note { timestamp, text }) => {
+                assert_eq!(timestamp, time);
+                println!("{}: {text}", timestamp.as_nanos());
+            }
+            Step::Value(Event::Group { items }) => println!("{items:?}"),
             Step::Header | Step::DictionaryClear | Step::DictionaryAdd => continue,
             Step::NeedMore => {
                 if decoder.read_from(&mut input, 64 << 10)? == 0 {
@@ -77,14 +85,14 @@ follow their own rules and may buffer payloads.
 **Opt in with `with_enum_tag("kind")`** on `StreamDecoder` or `AsyncReader`
 when the variant name is a field alongside the payload. The setting applies
 to both owned and scoped reads, including nested enums. For example, the same
-`Event` handles `{"kind":"Group","items":[{"text":"hello","kind":"Note"}]}`.
+`Event` handles a `Group` containing nested `Note` objects.
 Ordinary structs and maps still see all their fields.
 
 You choose one discriminator name per decoder. The field can appear anywhere,
 but AU won't infer a different name from its position. If one enum uses `type`
 instead of `kind`, put `#[serde(tag = "type")]` on that enum. Serde buffers
 its payload, so nested enums in that buffer may not see AU's `with_enum_tag`
-setting.
+setting and [strict timestamp fields](#timestamps) cannot recover their markers.
 
 - Each object using AU's setting needs exactly one string discriminator. Serde
   matches the variant name, including renames and aliases. Missing, duplicate,
@@ -136,9 +144,23 @@ mid-record. Keep the reader and wait for more input before retrying. Call
 | Integer | `deserialize_any` gives nonnegative `u64` or negative `i64`. Integer targets, including `i128`/`u128`, check sign and range without a float intermediate. |
 | Double | Native `f64`, including NaN and infinities. |
 | Inline or dictionary string | Strict UTF-8 for keys and text (including `deserialize_any`). Explicit byte visitors can borrow raw value bytes, even invalid UTF-8. |
-| Timestamp | `u64` nanoseconds. A derived `struct Timestamp(u64);` also accepts plain integers. `deserialize_any` and Serde buffering lose marker identity. |
+| Timestamp | `au::Timestamp` for native timestamps only; `u64` nanoseconds for permissive decoding. |
 | Array | Sequence or exact-length tuple. |
 | Object | Map or struct with string keys. |
+
+## Timestamps
+
+Use `timestamp: au::Timestamp` in a derived struct or enum variant to require
+the AU timestamp marker (`0x04`). `as_nanos()` returns the full `u64` count
+without timezone conversion. An ordinary integer in this field is a `Data`
+error. A `u64` field or a user-defined newtype wrapping `u64` still accepts
+both native timestamps and nonnegative integers.
+
+`deserialize_any` delivers both as `u64`. Once Serde buffers a field, the
+distinction is lost: `au::Timestamp` rejects **both** values on replay. This
+affects internally tagged and untagged enum payloads and fields collected by
+`#[serde(flatten)]`. Use `with_enum_tag` for inline enums: it reads the original
+bytes even for fields before the tag. A JSON number also lacks the native marker.
 
 ## Errors and limits
 

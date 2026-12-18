@@ -392,6 +392,7 @@ impl StreamDecoder {
     ///
     /// For an enum with a different field name, use e.g. `#[serde(tag = "type")]`.
     /// Serde buffers that payload, so nested enums in it may miss this setting.
+    /// Buffered fields lose marker identity and cannot decode as [`crate::Timestamp`].
     #[cfg(feature = "serde")]
     #[must_use]
     pub const fn with_enum_tag(mut self, tag: &'static str) -> Self {

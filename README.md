@@ -74,6 +74,8 @@ The `AuWriter` API is fluent and supports scalars (`value_i64`, `value_f64`,
 `value_str`, `value_bool`, `null`, `nanos`), containers (`map`, `array`,
 `start_map`/`end_map`, `start_array`/`end_array`), and key/value helpers
 (`kv_str`, `kv_i64`, `kv_u64`, `kv_f64`, `kv_bool`).
+Use `w.nanos(time.as_nanos())` to write an [`au::Timestamp`](src/timestamp.rs)
+with its native marker rather than as an ordinary integer.
 
 ### Decoding
 
@@ -82,6 +84,9 @@ Enable `serde` on `au` (also `tokio` for async input). Use `next_deserialized`
 to keep owned values or `next_scoped` to inspect borrowed fields. If objects
 identify their variant with a field like `"kind":"Note"`, use
 `with_enum_tag("kind")` with an ordinary derived enum, without `#[serde(tag)]`.
+Use `au::Timestamp` in directly decoded fields to require the native marker,
+or `u64` to accept both timestamps and integers. [Serde buffering](SERDE.md#timestamps)
+discards the marker.
 
 For push-based decoding, implement a [`ValueHandler`](src/handler.rs), wrap
 it in an [`AuRecordHandler`](src/record_handler.rs) (which resolves dictionary

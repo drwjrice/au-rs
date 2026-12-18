@@ -275,6 +275,18 @@ impl<'de> Deserializer<'de> {
         }
     }
 
+    #[cold]
+    fn wrong_timestamp(&mut self) -> Error {
+        let pos = self.source.pos();
+        // Preserve format errors for malformed values, including truncated operands.
+        if let Err(error) = self.skip() {
+            return error;
+        }
+        let mut error = Error::custom("expected a native AU timestamp");
+        error.pos = Some(pos);
+        error
+    }
+
     fn number<V: Visitor<'de>>(&mut self, visitor: V, tag: u8) -> Result<V::Value, Error> {
         let source = &mut self.source;
         let start = source.pos();
@@ -626,12 +638,20 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        visitor
-            .visit_newtype_struct(&mut *self)
-            .map_err(|e| self.remember(e))
+        if name == crate::timestamp::NAME {
+            let tag = Marker::Timestamp as u8;
+            if self.source.peek() == Some(tag) {
+                self.number(visitor, tag)
+            } else {
+                Err(self.wrong_timestamp())
+            }
+        } else {
+            visitor.visit_newtype_struct(&mut *self)
+        }
+        .map_err(|e| self.remember(e))
     }
 
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {

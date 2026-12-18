@@ -12,6 +12,7 @@ pub trait ValueHandler {
     fn on_int(&mut self, pos: usize, val: i64) {}
     fn on_uint(&mut self, pos: usize, val: u64) {}
     fn on_double(&mut self, pos: usize, val: f64) {}
+    /// Receives a native timestamp (see [`crate::Timestamp::from_nanos`]).
     fn on_time(&mut self, pos: usize, nanos: u64) {}
     fn on_dict_ref(&mut self, pos: usize, dict_idx: usize) -> Result<(), ParseError> {
         Ok(())
