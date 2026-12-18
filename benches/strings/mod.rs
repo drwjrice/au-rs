@@ -5,7 +5,14 @@ use au::string_intern::InternMode::{ForceExplicit, ForceIntern};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-fn decode<H: ValueHandler>(mut data: &[u8], mut handler: H) -> H {
+#[cfg(feature = "serde")]
+mod typed;
+
+fn decode<H: ValueHandler>(data: &[u8], handler: H) -> H {
+    decode_with_position(data, handler).0
+}
+
+fn decode_with_position<H: ValueHandler>(mut data: &[u8], mut handler: H) -> (H, usize) {
     let mut decoder = StreamDecoder::new(4 << 20).unwrap();
     loop {
         while let DecodeStatus::Record(_) = decoder.next_record(&mut handler).unwrap() {}
@@ -14,7 +21,7 @@ fn decode<H: ValueHandler>(mut data: &[u8], mut handler: H) -> H {
         }
     }
     decoder.finish().unwrap();
-    handler
+    (handler, decoder.position())
 }
 
 struct Encoding<'a> {
@@ -194,4 +201,8 @@ pub(super) fn bench_strings(c: &mut Criterion) {
     group.bench_function("batch/owned", |b| {
         b.iter(|| decode(&batch, Owned::<true>::default()).roots);
     });
+    group.finish();
+
+    #[cfg(feature = "serde")]
+    typed::bench(c, &batch, expected);
 }
