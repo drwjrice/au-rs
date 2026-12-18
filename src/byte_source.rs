@@ -72,12 +72,9 @@ impl<'a> BufferByteSource<'a> {
     pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], ParseError> {
         // `self.pos <= self.buf.len()` always holds, so this slice never panics.
         let remaining = &self.buf[self.pos..];
-        let slice = remaining.get(..len).ok_or_else(|| {
-            ParseError::incomplete(format!(
-                "read_bytes: not enough data, need {} more bytes",
-                len - remaining.len()
-            ))
-        })?;
+        let slice = remaining
+            .get(..len)
+            .ok_or_else(|| short_read(len, remaining))?;
         self.pos += len;
         Ok(slice)
     }
@@ -85,9 +82,22 @@ impl<'a> BufferByteSource<'a> {
     #[inline]
     pub fn skip(&mut self, len: usize) -> Result<(), ParseError> {
         if len > self.buf.len() - self.pos {
-            return Err(ParseError::incomplete("skip: not enough data"));
+            return Err(short_skip());
         }
         self.pos += len;
         Ok(())
     }
+}
+
+#[cold]
+fn short_read(len: usize, remaining: &[u8]) -> ParseError {
+    ParseError::incomplete(format!(
+        "read_bytes: not enough data, need {} more bytes",
+        len - remaining.len()
+    ))
+}
+
+#[cold]
+fn short_skip() -> ParseError {
+    ParseError::incomplete("skip: not enough data")
 }

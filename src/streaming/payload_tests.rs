@@ -10,6 +10,21 @@ const REFERENCE: &[u8] = b"V\x04\0\0\0\x04\x0a\0\x0f\n";
 struct Ignore;
 impl ValueHandler for Ignore {}
 
+impl StreamDecoder {
+    fn next_bounded(
+        &mut self,
+        read: impl for<'de> FnOnce(&mut BufferByteSource<'de>, &'de Dict) -> Result<(), ParseError>,
+    ) -> Result<DecodeStatus, ParseError> {
+        self.dispatch_bounded(|mut value, dict| {
+            read(&mut value, dict)?;
+            if !value.remaining().is_empty() {
+                return Err(ParseError::new("trailing bytes in value payload"));
+            }
+            Ok(())
+        })
+    }
+}
+
 fn cleared(limit: usize) -> StreamDecoder {
     let mut stream = StreamDecoder::new(limit).unwrap();
     stream.feed(CLEAR).unwrap();

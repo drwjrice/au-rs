@@ -237,6 +237,12 @@ cargo clippy --all-targets
 
 Requires a Rust toolchain with **edition 2024** support.
 
+On hot decode paths, put message formatting and error construction inside a
+named `#[cold]` helper like `Dict::bad_index`. This helps the compiler keep
+rare error handling out of the code it inlines for valid input. Inlining can
+vary by feature set, so benchmark changes with both `cargo bench` and
+`cargo bench --features serde`.
+
 ## Fuzzing
 
 A coverage-guided [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) /

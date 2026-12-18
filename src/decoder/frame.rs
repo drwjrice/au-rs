@@ -19,19 +19,12 @@ impl FrameState {
         offset: usize,
         #[cfg(test)] entry_headers: &mut usize,
     ) -> Result<Option<usize>, ParseError> {
-        let exceeds = || {
-            ParseError::new(format!(
-                "pending record exceeds {limit} bytes at offset {offset}"
-            ))
-        };
         let boundary = |start: usize, len: usize| {
             let end = start
                 .checked_add(len)
                 .filter(|&n| n <= limit)
-                .ok_or_else(exceeds)?;
-            offset
-                .checked_add(end)
-                .ok_or_else(|| ParseError::new("stream position overflow"))?;
+                .ok_or_else(|| exceeded(limit, offset))?;
+            offset.checked_add(end).ok_or_else(overflow)?;
             Ok::<_, ParseError>(end)
         };
 
@@ -45,11 +38,7 @@ impl FrameState {
                         b'H' | b'A' => 7,
                         b'C' => 4,
                         b'V' => 8,
-                        _ => {
-                            return Err(ParseError::new(format!(
-                                "Unexpected character at start of record: 0x{tag:02x}"
-                            )));
-                        }
+                        _ => return Err(super::bad_record(tag)),
                     };
                     boundary(0, min_len)?;
 
@@ -61,7 +50,7 @@ impl FrameState {
                         continue;
                     }
 
-                    let Some(end) = payload_end(bytes, tag, boundary)? else {
+                    let Some(end) = payload_end(bytes, offset, tag, boundary)? else {
                         boundary(bytes.len(), 3)?;
                         return Ok(None);
                     };
@@ -80,7 +69,7 @@ impl FrameState {
                         continue;
                     }
 
-                    let mut source = BufferByteSource::with_offset(&bytes[next..], next);
+                    let mut source = BufferByteSource::with_offset(&bytes[next..], offset + next);
                     source.next_byte();
                     let Some(len) = string_prefix(&mut source, tag)? else {
                         boundary(bytes.len(), 3)?;
@@ -91,7 +80,7 @@ impl FrameState {
                     {
                         *entry_headers += 1;
                     }
-                    let next = boundary(source.pos(), len)?;
+                    let next = boundary(next + source.consumed(), len)?;
                     boundary(next, 2)?;
                     *self = Self::DictionaryAdd { next };
                 }
@@ -99,7 +88,7 @@ impl FrameState {
                     let Some(tail) = bytes.get(frame_len - 2..) else {
                         return Ok(None);
                     };
-                    let mut source = BufferByteSource::new(tail);
+                    let mut source = BufferByteSource::with_offset(tail, offset + frame_len - 2);
                     for expected in [Marker::RecordEnd as u8, b'\n'] {
                         if source.peek().is_none() {
                             return Ok(None);
@@ -116,10 +105,11 @@ impl FrameState {
 /// Locate the terminator without materializing metadata or parsing a value.
 fn payload_end(
     bytes: &[u8],
+    offset: usize,
     tag: u8,
     boundary: impl Fn(usize, usize) -> Result<usize, ParseError>,
 ) -> Result<Option<usize>, ParseError> {
-    let mut source = BufferByteSource::new(bytes);
+    let mut source = BufferByteSource::with_offset(bytes, offset);
     source.next_byte();
 
     let len = if tag == b'V' {
@@ -130,7 +120,7 @@ fn payload_end(
         let Some(len) = varint_prefix(&mut source)? else {
             return Ok(None);
         };
-        value_payload_len(len as usize)?
+        value_payload_len(len as usize).map_err(|e| short_frame(e, &source))?
     } else {
         if tag == b'H' {
             for expected in *b"AU" {
@@ -152,7 +142,7 @@ fn payload_end(
             return Ok(None);
         }
         if tag == b'C' {
-            return Ok(Some(source.pos()));
+            return Ok(Some(source.consumed()));
         }
 
         let Some(marker) = source.next_byte() else {
@@ -162,10 +152,33 @@ fn payload_end(
             return Ok(None);
         };
         if len > MAX_METADATA_SIZE {
-            return Err(ParseError::new("String too long"));
+            return Err(long_metadata(&source));
         }
         len
     };
 
-    boundary(source.pos(), len).map(Some)
+    boundary(source.consumed(), len).map(Some)
+}
+
+#[cold]
+fn short_frame(error: ParseError, source: &BufferByteSource) -> ParseError {
+    error.at(source.pos() - 1)
+}
+
+#[cold]
+fn exceeded(limit: usize, offset: usize) -> ParseError {
+    ParseError::limit(
+        format!("pending record exceeds {limit} bytes at offset {offset}"),
+        offset,
+    )
+}
+
+#[cold]
+fn overflow() -> ParseError {
+    ParseError::new("stream position overflow")
+}
+
+#[cold]
+fn long_metadata(source: &BufferByteSource) -> ParseError {
+    ParseError::new("String too long").at(source.pos() - 1)
 }

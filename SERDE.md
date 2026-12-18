@@ -1,19 +1,20 @@
-# AU v1 typed decoding — proposed contract
+# AU v1 typed decoding
 
-**These APIs and examples are not implemented yet.** The non-default `serde`
+**Synchronous owned decoding is available. Scoped and async APIs are proposed.** The non-default `serde`
 feature enables Serde 1 independently of `tokio`. Derives and JSON comparisons
-are dev-only. Typed decoding will reuse the callback readers' framing,
+are dev-only. Typed decoding reuses the callback readers' framing,
 dictionary and refill logic. A future serializer will use the same AU v1 wire
 format as the manual writer.
 
 ## One record per step
 
-Proposed `StreamDecoder` methods (`serde`):
+`au::streaming::{StreamDecoder, Step}` with `serde`:
 
 ```rust
 enum Step<T> { Header, DictionaryClear, DictionaryAdd, Value(T), NeedMore }
 
 fn next_deserialized<T: DeserializeOwned>(&mut self) -> Result<Step<T>, DecodeError>;
+// Proposed:
 fn next_scoped<R>(&mut self, inspect: impl for<'de> FnOnce(Value<'de>)
     -> Result<R, DecodeError>) -> Result<Step<R>, DecodeError>;
 ```
@@ -109,6 +110,8 @@ handling. Never select on the first occurrence alone.
 
 ## Failure and limits
 
+`au::error::DecodeError` exposes `kind()` (`au::error::DecodeErrorKind`),
+`position()` and `message()`. Pending-byte limits point to the record start.
 Report the first error encountered, without rescanning for a higher-priority
 cause: **format** (malformed AU or invalid reference), **data** (type, range,
 UTF-8 or visitor rejection), **limit** (pending bytes or nesting), or

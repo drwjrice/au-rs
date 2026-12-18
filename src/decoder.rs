@@ -7,19 +7,19 @@ use crate::handler::{RecordHandler, ValueHandler};
 
 #[cfg(feature = "serde")]
 mod de;
+#[cfg(feature = "serde")]
+pub(crate) use de::deserialize;
 mod frame;
 pub(crate) use frame::FrameState;
 
 const MAX_DEPTH: usize = 2048;
 
 fn expect(source: &mut BufferByteSource, expected: u8) -> Result<(), ParseError> {
-    let c = source.next_byte().ok_or_else(|| {
-        ParseError::incomplete(format!("Unexpected EOF, expected 0x{expected:02x}"))
-    })?;
+    let c = source
+        .next_byte()
+        .ok_or_else(|| missing_expected(expected))?;
     if c != expected {
-        return Err(ParseError::new(format!(
-            "Unexpected character: 0x{c:02x}, expected 0x{expected:02x}"
-        )));
+        return Err(bad_expected(c, expected, source));
     }
     Ok(())
 }
@@ -41,7 +41,7 @@ fn read_double(source: &mut BufferByteSource) -> Result<f64, ParseError> {
 
 #[inline]
 fn read_varint(source: &mut BufferByteSource) -> Result<u64, ParseError> {
-    varint_prefix(source)?.ok_or_else(|| ParseError::incomplete("Unexpected end of file"))
+    varint_prefix(source)?.ok_or_else(eof)
 }
 
 #[inline]
@@ -50,7 +50,7 @@ fn varint_prefix(source: &mut BufferByteSource) -> Result<Option<u64>, ParseErro
     let mut result: u64 = 0;
     loop {
         if shift >= 64 {
-            return Err(ParseError::new("Bad varint encoding"));
+            return Err(bad_varint(source));
         }
         let Some(i) = source.next_byte() else {
             return Ok(None);
@@ -65,10 +65,8 @@ fn varint_prefix(source: &mut BufferByteSource) -> Result<Option<u64>, ParseErro
 }
 
 fn parse_format_version(source: &mut BufferByteSource) -> Result<u64, ParseError> {
-    let c = source
-        .next_byte()
-        .ok_or_else(|| ParseError::incomplete("Expected version number, got EOF"))?;
-    version_prefix(source, c)?.ok_or_else(|| ParseError::incomplete("Unexpected end of file"))
+    let c = source.next_byte().ok_or_else(missing_version)?;
+    version_prefix(source, c)?.ok_or_else(eof)
 }
 
 fn version_prefix(source: &mut BufferByteSource, c: u8) -> Result<Option<u64>, ParseError> {
@@ -80,13 +78,11 @@ fn version_prefix(source: &mut BufferByteSource, c: u8) -> Result<Option<u64>, P
         };
         version
     } else {
-        return Err(ParseError::new("Expected version number"));
+        return Err(expected_version(source));
     };
 
     if version != AU_FORMAT_VERSION as u64 {
-        return Err(ParseError::new(format!(
-            "Bad format version: expected {AU_FORMAT_VERSION}, got {version}"
-        )));
+        return Err(bad_version(version, source));
     }
     Ok(Some(version))
 }
@@ -119,7 +115,7 @@ fn read_string_operand(source: &mut BufferByteSource) -> Result<usize, ParseErro
 
 /// Parse the length of a full string from the tag byte already read.
 fn parse_string_length(source: &mut BufferByteSource, tag: u8) -> Result<usize, ParseError> {
-    string_prefix(source, tag)?.ok_or_else(|| ParseError::incomplete("Unexpected end of file"))
+    string_prefix(source, tag)?.ok_or_else(eof)
 }
 
 fn string_prefix(source: &mut BufferByteSource, tag: u8) -> Result<Option<usize>, ParseError> {
@@ -128,9 +124,7 @@ fn string_prefix(source: &mut BufferByteSource, tag: u8) -> Result<Option<usize>
     } else if tag == Marker::String as u8 {
         Ok(varint_prefix(source)?.map(|len| len as usize))
     } else {
-        Err(ParseError::new(format!(
-            "Expected a string, got 0x{tag:02x}"
-        )))
+        Err(bad_string(tag, source))
     }
 }
 
@@ -139,9 +133,7 @@ fn parse_full_string_record(
     handler: &mut impl RecordHandler,
 ) -> Result<(), ParseError> {
     let sov = source.pos();
-    let c = source
-        .next_byte()
-        .ok_or_else(|| ParseError::incomplete("Expected a string, got EOF"))?;
+    let c = source.next_byte().ok_or_else(missing_string)?;
     let len = parse_string_length(source, c)?;
     handler.on_string_start(sov, len);
     let data = source.read_bytes(len)?;
@@ -157,13 +149,11 @@ pub fn parse_value<H: ValueHandler>(
     depth: usize,
 ) -> Result<(), ParseError> {
     if depth > MAX_DEPTH {
-        return Err(ParseError::new("File too deeply nested"));
+        return Err(too_deep(source));
     }
 
     let sov = source.pos();
-    let c = source
-        .next_byte()
-        .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of value"))?;
+    let c = source.next_byte().ok_or_else(missing_value)?;
 
     if let Some(idx) = small_dict_ref(c) {
         return handler.on_dict_ref(sov, idx);
@@ -196,9 +186,7 @@ pub fn parse_value<H: ValueHandler>(
             let v = read_varint(source)?;
             let neg_int_limit: u64 = (i64::MAX as u64) + 1;
             if v > neg_int_limit {
-                return Err(ParseError::new(format!(
-                    "Signed int overflows i64: (-){v} 0x{v:016x}"
-                )));
+                return Err(bad_signed(v));
             }
             handler.on_int(sov, -(v as i64));
         }
@@ -210,9 +198,7 @@ pub fn parse_value<H: ValueHandler>(
             let val = read_le_u64(source)?;
             let neg_int_limit: u64 = (i64::MAX as u64) + 1;
             if val > neg_int_limit {
-                return Err(ParseError::new(format!(
-                    "Signed int overflows i64: (-){val} 0x{val:016x}"
-                )));
+                return Err(bad_signed(val));
             }
             // 0 should be encoded as PosInt64, so val >= 1 for NegInt64
             // Use wrapping arithmetic to handle i64::MIN correctly
@@ -236,7 +222,7 @@ pub fn parse_value<H: ValueHandler>(
             loop {
                 match source.peek() {
                     Some(b) if b == Marker::ArrayEnd as u8 => break,
-                    None => return Err(ParseError::incomplete("Unexpected EOF in array")),
+                    None => return Err(missing_array()),
                     _ => {}
                 }
                 parse_value(source, handler, depth + 1)?;
@@ -249,7 +235,7 @@ pub fn parse_value<H: ValueHandler>(
             loop {
                 match source.peek() {
                     Some(b) if b == Marker::ObjectEnd as u8 => break,
-                    None => return Err(ParseError::incomplete("Unexpected EOF in object")),
+                    None => return Err(missing_object()),
                     _ => {}
                 }
                 parse_key(source, handler)?;
@@ -258,11 +244,7 @@ pub fn parse_value<H: ValueHandler>(
             expect(source, Marker::ObjectEnd as u8)?;
             handler.on_object_end();
         }
-        _ => {
-            return Err(ParseError::new(format!(
-                "Unexpected character at start of value: 0x{c:02x}"
-            )));
-        }
+        _ => return Err(bad_value(c)),
     }
     Ok(())
 }
@@ -272,9 +254,7 @@ fn parse_key<H: ValueHandler>(
     handler: &mut H,
 ) -> Result<(), ParseError> {
     let sov = source.pos();
-    let c = source
-        .next_byte()
-        .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of key"))?;
+    let c = source.next_byte().ok_or_else(missing_key)?;
     if let Some(idx) = small_dict_ref(c) {
         return handler.on_dict_ref(sov, idx);
     }
@@ -287,11 +267,7 @@ fn parse_key<H: ValueHandler>(
             let len = read_string_operand(source)?;
             parse_string_data(source, sov, len, handler)?;
         }
-        _ => {
-            return Err(ParseError::new(format!(
-                "Unexpected character at start of key: 0x{c:02x}"
-            )));
-        }
+        _ => return Err(bad_key(c)),
     }
     Ok(())
 }
@@ -306,20 +282,17 @@ fn parse_full_string_to_string(
     source: &mut BufferByteSource,
     max_len: usize,
 ) -> Result<String, ParseError> {
-    let c = source
-        .next_byte()
-        .ok_or_else(|| ParseError::incomplete("Expected a string, got EOF"))?;
+    let c = source.next_byte().ok_or_else(missing_string)?;
     let len = parse_string_length(source, c)?;
     if len > max_len {
-        return Err(ParseError::new("String too long"));
+        return Err(long_string());
     }
     let data = source.read_bytes(len)?;
     Ok(String::from_utf8_lossy(data).into_owned())
 }
 
 fn value_payload_len(len: usize) -> Result<usize, ParseError> {
-    len.checked_sub(2)
-        .ok_or_else(|| ParseError::new(format!("Value record length too small: {len}")))
+    len.checked_sub(2).ok_or_else(|| short_value(len))
 }
 
 /// Parse the body after the V tag. Callback handlers historically see the
@@ -336,9 +309,7 @@ pub(crate) fn parse_value_record(
     on_value(backref as usize, value_len, source)?;
     term(source)?;
     if source.pos() - start_of_value != len {
-        return Err(ParseError::new(
-            "could be a parse error, or internal error: value handler didn't skip value!",
-        ));
+        return Err(bad_handler());
     }
     Ok(true)
 }
@@ -348,9 +319,7 @@ pub fn parse_record<H: RecordHandler>(
     source: &mut BufferByteSource,
     handler: &mut H,
 ) -> Result<bool, ParseError> {
-    let c = source
-        .next_byte()
-        .ok_or_else(|| ParseError::incomplete("Unexpected EOF at start of record"))?;
+    let c = source.next_byte().ok_or_else(missing_record)?;
     handler.on_record_start(source.pos() - 1);
 
     match c {
@@ -371,11 +340,13 @@ pub fn parse_record<H: RecordHandler>(
         }
         b'A' => {
             let backref = read_backref(source)?;
-            handler.on_dict_add_start(backref as usize)?;
+            handler
+                .on_dict_add_start(backref as usize)
+                .map_err(|e| bad_ref(e, source))?;
             loop {
                 match source.peek() {
                     Some(b) if b == Marker::RecordEnd as u8 => break,
-                    None => return Err(ParseError::incomplete("Unexpected EOF in dict add")),
+                    None => return Err(missing_add()),
                     _ => {}
                 }
                 parse_full_string_record(source, handler)?;
@@ -386,9 +357,7 @@ pub fn parse_record<H: RecordHandler>(
         b'V' => parse_value_record(source, |backref, len, source| {
             handler.on_value(backref, len, source)
         }),
-        other => Err(ParseError::new(format!(
-            "Unexpected character at start of record: 0x{other:02x}"
-        ))),
+        other => Err(bad_record(other)),
     }
 }
 
@@ -433,4 +402,132 @@ fn check_header(source: &mut BufferByteSource) -> Result<(), ParseError> {
     parse_full_string_to_string(source, MAX_METADATA_SIZE)?;
     term(source)?;
     Ok(())
+}
+
+#[cold]
+fn bad_ref(e: ParseError, source: &BufferByteSource) -> ParseError {
+    e.at(source.pos() - 4)
+}
+
+#[cold]
+fn missing_expected(expected: u8) -> ParseError {
+    ParseError::incomplete(format!("Unexpected EOF, expected 0x{expected:02x}"))
+}
+
+#[cold]
+fn bad_expected(c: u8, expected: u8, source: &BufferByteSource) -> ParseError {
+    ParseError::new(format!(
+        "Unexpected character: 0x{c:02x}, expected 0x{expected:02x}"
+    ))
+    .at(source.pos() - 1)
+}
+
+#[cold]
+fn eof() -> ParseError {
+    ParseError::incomplete("Unexpected end of file")
+}
+
+#[cold]
+fn bad_varint(source: &BufferByteSource) -> ParseError {
+    ParseError::new("Bad varint encoding").at(source.pos() - 1)
+}
+
+#[cold]
+fn missing_version() -> ParseError {
+    ParseError::incomplete("Expected version number, got EOF")
+}
+
+#[cold]
+fn expected_version(source: &BufferByteSource) -> ParseError {
+    ParseError::new("Expected version number").at(source.pos() - 1)
+}
+
+#[cold]
+fn bad_version(version: u64, source: &BufferByteSource) -> ParseError {
+    ParseError::new(format!(
+        "Bad format version: expected {AU_FORMAT_VERSION}, got {version}"
+    ))
+    .at(source.pos() - 1)
+}
+
+#[cold]
+fn bad_string(tag: u8, source: &BufferByteSource) -> ParseError {
+    ParseError::new(format!("Expected a string, got 0x{tag:02x}")).at(source.pos() - 1)
+}
+
+#[cold]
+fn missing_string() -> ParseError {
+    ParseError::incomplete("Expected a string, got EOF")
+}
+
+#[cold]
+fn too_deep(source: &BufferByteSource) -> ParseError {
+    ParseError::limit("File too deeply nested", source.pos())
+}
+
+#[cold]
+fn missing_value() -> ParseError {
+    ParseError::incomplete("Unexpected EOF at start of value")
+}
+
+#[cold]
+fn bad_signed(v: u64) -> ParseError {
+    ParseError::new(format!("Signed int overflows i64: (-){v} 0x{v:016x}"))
+}
+
+#[cold]
+fn missing_array() -> ParseError {
+    ParseError::incomplete("Unexpected EOF in array")
+}
+
+#[cold]
+fn missing_object() -> ParseError {
+    ParseError::incomplete("Unexpected EOF in object")
+}
+
+#[cold]
+fn bad_value(c: u8) -> ParseError {
+    ParseError::new(format!("Unexpected character at start of value: 0x{c:02x}"))
+}
+
+#[cold]
+fn missing_key() -> ParseError {
+    ParseError::incomplete("Unexpected EOF at start of key")
+}
+
+#[cold]
+fn bad_key(c: u8) -> ParseError {
+    ParseError::new(format!("Unexpected character at start of key: 0x{c:02x}"))
+}
+
+#[cold]
+fn long_string() -> ParseError {
+    ParseError::new("String too long")
+}
+
+#[cold]
+fn short_value(len: usize) -> ParseError {
+    ParseError::new(format!("Value record length too small: {len}"))
+}
+
+#[cold]
+fn bad_handler() -> ParseError {
+    ParseError::new("could be a parse error, or internal error: value handler didn't skip value!")
+}
+
+#[cold]
+fn missing_record() -> ParseError {
+    ParseError::incomplete("Unexpected EOF at start of record")
+}
+
+#[cold]
+fn missing_add() -> ParseError {
+    ParseError::incomplete("Unexpected EOF in dict add")
+}
+
+#[cold]
+fn bad_record(other: u8) -> ParseError {
+    ParseError::new(format!(
+        "Unexpected character at start of record: 0x{other:02x}"
+    ))
 }

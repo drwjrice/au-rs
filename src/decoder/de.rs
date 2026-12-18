@@ -73,7 +73,23 @@ struct Deserializer<'de> {
     key: bool,
 }
 
-#[allow(dead_code)] // Private until the framed decoder calls it.
+pub(crate) fn deserialize<'de, T: Deserialize<'de>>(
+    source: BufferByteSource<'de>,
+    dict: &'de Dict,
+) -> Result<T, ParseError> {
+    use crate::error::DecodeErrorKind;
+
+    let start = source.pos();
+    decode(source, dict).map_err(|error| {
+        let pos = error.pos.unwrap_or(start);
+        match error.cause {
+            Cause::Format(error) => error.at(pos),
+            Cause::Data(message) => ParseError::new(message).located(pos, DecodeErrorKind::Data),
+            Cause::Limit => ParseError::limit("nesting limit exceeded", pos),
+        }
+    })
+}
+
 fn decode<'de, T: Deserialize<'de>>(
     source: BufferByteSource<'de>,
     dict: &'de Dict,

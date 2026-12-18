@@ -20,6 +20,8 @@ use std::io::{self, Read};
 use crate::byte_source::BufferByteSource;
 use crate::decoder::{FrameState, parse_record};
 use crate::dictionary::Dictionary;
+#[cfg(feature = "serde")]
+use crate::error::DecodeError;
 use crate::error::ParseError;
 use crate::handler::ValueHandler;
 use crate::record_handler::AuRecordHandler;
@@ -54,6 +56,18 @@ pub enum RecordKind {
 #[must_use]
 pub enum DecodeStatus {
     Record(RecordKind),
+    NeedMore,
+}
+
+/// One complete AU record, or a request for more input without advancing.
+#[cfg(feature = "serde")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum Step<T> {
+    Header,
+    DictionaryClear,
+    DictionaryAdd,
+    Value(T),
     NeedMore,
 }
 
@@ -113,9 +127,7 @@ impl StreamDecoder {
     /// It must be positive. Refill chunk sizes are chosen separately by callers.
     pub fn new(max_pending: usize) -> Result<Self, ParseError> {
         if max_pending == 0 {
-            return Err(ParseError::new(
-                "maximum pending record size must be positive",
-            ));
+            return Err(invalid_limit());
         }
         Ok(Self {
             input: Vec::new(),
@@ -177,9 +189,7 @@ impl StreamDecoder {
         self.compact();
         let n = bytes.len().min(self.max_pending - self.end);
         let end = self.end + n;
-        self.offset
-            .checked_add(end)
-            .ok_or_else(|| ParseError::new("stream position overflow"))?;
+        self.offset.checked_add(end).ok_or_else(overflow)?;
         self.reserve(end);
         let reused = n.min(self.input.len() - self.end);
         self.input[self.end..self.end + reused].copy_from_slice(&bytes[..reused]);
@@ -282,11 +292,48 @@ impl StreamDecoder {
         })
     }
 
-    #[cfg(test)]
-    fn next_bounded(
+    /// Decode one record, returning an owned value only after full validation.
+    /// Drain to [`Step::NeedMore`] before refilling or checking [`Self::finish`].
+    /// Errors latch for both APIs and leave the cursor at the failed record.
+    /// Side effects of custom visitors cannot be rolled back.
+    ///
+    /// ```
+    /// use au::streaming::{Step, StreamDecoder};
+    /// let mut decoder = StreamDecoder::new(1024)?;
+    /// decoder.feed(b"C\x61\x0f\nV\x04\0\0\0\x03\x61\x0f\n")?;
+    /// assert_eq!(decoder.next_deserialized::<u8>()?, Step::DictionaryClear);
+    /// assert_eq!(decoder.next_deserialized::<u8>()?, Step::Value(1));
+    /// assert_eq!(decoder.next_deserialized::<u8>()?, Step::NeedMore);
+    /// decoder.finish()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "serde")]
+    pub fn next_deserialized<T: serde::de::DeserializeOwned>(
+        &mut self,
+    ) -> Result<Step<T>, DecodeError> {
+        let mut value = None;
+        let status = self
+            .dispatch_bounded(|source, dict| {
+                value = Some(crate::decoder::deserialize(source, dict)?);
+                Ok(())
+            })
+            .map_err(|error| DecodeError::from_parse(error, self.position()))?;
+        Ok(match status {
+            DecodeStatus::NeedMore => Step::NeedMore,
+            DecodeStatus::Record(RecordKind::Header) => Step::Header,
+            DecodeStatus::Record(RecordKind::DictionaryClear) => Step::DictionaryClear,
+            DecodeStatus::Record(RecordKind::DictionaryAdd) => Step::DictionaryAdd,
+            DecodeStatus::Record(RecordKind::Value) => {
+                Step::Value(value.expect("value record dispatched"))
+            }
+        })
+    }
+
+    #[cfg(any(test, feature = "serde"))]
+    fn dispatch_bounded(
         &mut self,
         read: impl for<'de> FnOnce(
-            &mut BufferByteSource<'de>,
+            BufferByteSource<'de>,
             &'de crate::dictionary::Dict,
         ) -> Result<(), ParseError>,
     ) -> Result<DecodeStatus, ParseError> {
@@ -300,14 +347,14 @@ impl StreamDecoder {
             let offset = source.pos();
             source.next_byte();
             crate::decoder::parse_value_record(source, |backref, len, source| {
-                let dict = dictionary.find_dictionary_ref(offset, backref)?;
+                let dict = dictionary
+                    .find_dictionary_ref(offset, backref)
+                    .map_err(|e| e.at(offset + 1))?;
                 let start = source.pos();
-                let mut value = BufferByteSource::with_offset(source.read_bytes(len)?, start);
-                read(&mut value, dict)?;
-                if !value.remaining().is_empty() {
-                    return Err(ParseError::new("trailing bytes in value payload"));
-                }
-                Ok(())
+                read(
+                    BufferByteSource::with_offset(source.read_bytes(len)?, start),
+                    dict,
+                )
             })
         })
     }
@@ -353,9 +400,9 @@ impl StreamDecoder {
         let mut source = BufferByteSource::with_offset(&bytes[..frame_len], offset);
         let result = dispatch(&mut source, &mut self.dictionary, &mut self.scratch);
         // A short read inside a complete record cannot be repaired by appending.
-        result.map_err(|error| ParseError::new(error.to_string()))?;
+        result.map_err(ParseError::terminal)?;
         if source.consumed() != frame_len {
-            return Err(ParseError::new("record length does not match frame"));
+            return Err(mismatch());
         }
         self.cursor += frame_len;
         self.frame = FrameState::Start;
@@ -375,11 +422,7 @@ impl StreamDecoder {
             return Err(error.clone());
         }
         if self.pending() != 0 {
-            return Err(ParseError::incomplete(format!(
-                "{} trailing bytes after the last complete record at offset {}",
-                self.pending(),
-                self.position()
-            )));
+            return Err(trailing(self));
         }
         Ok(())
     }
@@ -452,4 +495,28 @@ fn reservations_reuse_initialized_storage_without_clearing() {
 
     assert_eq!(decoder.input.len(), 12);
     decoder.finish().unwrap();
+}
+
+#[cold]
+fn invalid_limit() -> ParseError {
+    ParseError::new("maximum pending record size must be positive")
+}
+
+#[cold]
+fn overflow() -> ParseError {
+    ParseError::new("stream position overflow")
+}
+
+#[cold]
+fn mismatch() -> ParseError {
+    ParseError::new("record length does not match frame")
+}
+
+#[cold]
+fn trailing(decoder: &StreamDecoder) -> ParseError {
+    ParseError::incomplete(format!(
+        "{} trailing bytes after the last complete record at offset {}",
+        decoder.pending(),
+        decoder.position()
+    ))
 }
