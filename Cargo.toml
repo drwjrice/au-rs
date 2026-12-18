@@ -26,6 +26,10 @@ tokio = { version = "1", default-features = false, features = ["rt", "io-util"] 
 name = "au_bench"
 harness = false
 
+[profile.release-lto]
+inherits = "release"
+lto = "thin"
+
 [lints.rust]
 unsafe_code = "forbid"
 

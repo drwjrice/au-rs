@@ -26,10 +26,49 @@ struct Error {
 }
 
 impl Error {
+    #[cold]
     const fn format(pos: usize, error: ParseError) -> Self {
         Self {
             cause: Cause::Format(error),
             pos: Some(pos),
+        }
+    }
+
+    #[cold]
+    fn invalid(pos: usize, message: &'static str) -> Self {
+        Self::format(pos, ParseError::new(message))
+    }
+
+    #[cold]
+    fn expected_value(pos: usize) -> Self {
+        Self::format(pos, ParseError::incomplete("Expected value"))
+    }
+
+    #[cold]
+    fn unexpected_marker(pos: usize, tag: u8) -> Self {
+        Self::format(
+            pos,
+            ParseError::new(format!("Unexpected value marker 0x{tag:02x}")),
+        )
+    }
+
+    #[cold]
+    const fn limit(pos: usize) -> Self {
+        Self {
+            cause: Cause::Limit,
+            pos: Some(pos),
+        }
+    }
+
+    #[cold]
+    fn into_parse_error(self, start: usize) -> ParseError {
+        use crate::error::DecodeErrorKind;
+
+        let pos = self.pos.unwrap_or(start);
+        match self.cause {
+            Cause::Format(error) => error.at(pos),
+            Cause::Data(message) => ParseError::new(message).located(pos, DecodeErrorKind::Data),
+            Cause::Limit => ParseError::limit("nesting limit exceeded", pos),
         }
     }
 }
@@ -57,6 +96,7 @@ impl std::error::Error for Error {
 }
 
 impl de::Error for Error {
+    #[cold]
     fn custom<T: fmt::Display>(msg: T) -> Self {
         Self {
             cause: Cause::Data(msg.to_string()),
@@ -77,17 +117,8 @@ pub(crate) fn deserialize<'de, T: Deserialize<'de>>(
     source: BufferByteSource<'de>,
     dict: &'de Dict,
 ) -> Result<T, ParseError> {
-    use crate::error::DecodeErrorKind;
-
     let start = source.pos();
-    decode(source, dict).map_err(|error| {
-        let pos = error.pos.unwrap_or(start);
-        match error.cause {
-            Cause::Format(error) => error.at(pos),
-            Cause::Data(message) => ParseError::new(message).located(pos, DecodeErrorKind::Data),
-            Cause::Limit => ParseError::limit("nesting limit exceeded", pos),
-        }
-    })
+    decode(source, dict).map_err(|error| error.into_parse_error(start))
 }
 
 fn decode<'de, T: Deserialize<'de>>(
@@ -111,25 +142,24 @@ fn decode<'de, T: Deserialize<'de>>(
         error
     })?;
     if de.source.pos() == start {
-        return Err(Error::format(start, ParseError::new("Missing root value")));
+        return Err(Error::invalid(start, "Missing root value"));
     }
     if de.source.peek().is_some() {
-        return Err(Error::format(
-            de.source.pos(),
-            ParseError::new("Trailing payload"),
-        ));
+        return Err(Error::invalid(de.source.pos(), "Trailing payload"));
     }
     Ok(value)
 }
 
 impl<'de> Deserializer<'de> {
     // A custom target can catch or replace an error returned by a nested call.
+    #[cold]
     fn remember(&mut self, mut error: Error) -> Error {
         error.pos.get_or_insert(self.source.pos());
         self.first_error.get_or_insert_with(|| error.clone());
         error
     }
 
+    #[cold]
     fn operand_error(source: &BufferByteSource, error: ParseError) -> Error {
         let pos = if error.is_incomplete() {
             source.end_pos()
@@ -148,7 +178,7 @@ impl<'de> Deserializer<'de> {
         };
         let tag = source
             .next_byte()
-            .ok_or_else(|| parse(ParseError::incomplete("Expected value")))?;
+            .ok_or_else(|| Error::expected_value(end))?;
         let raw = if let Some(index) = small_dict_ref(tag) {
             self.dict.at(index).map_err(parse)?
         } else if tag & SMALL_INT_NEGATIVE != 0 {
@@ -188,7 +218,7 @@ impl<'de> Deserializer<'de> {
                         return visitor.visit_u64(0);
                     }
                     let n = i64::try_from(-i128::from(magnitude))
-                        .map_err(|_| parse(ParseError::new("Signed int overflows i64")))?;
+                        .map_err(|_| Error::invalid(start, "Signed int overflows i64"))?;
                     return visitor.visit_i64(n);
                 }
                 Ok(Marker::DictRef) => self
@@ -203,11 +233,7 @@ impl<'de> Deserializer<'de> {
                 Ok(Marker::ArrayStart | Marker::ObjectStart) => {
                     return Err(Error::custom("expected scalar"));
                 }
-                _ => {
-                    return Err(parse(ParseError::new(format!(
-                        "Unexpected value marker 0x{tag:02x}"
-                    ))));
-                }
+                _ => return Err(Error::unexpected_marker(start, tag)),
             }
         };
         if bytes {
@@ -219,12 +245,14 @@ impl<'de> Deserializer<'de> {
         visitor.visit_borrowed_str(std::str::from_utf8(raw).map_err(Error::custom)?)
     }
 
+    #[inline]
     fn tag(&self) -> Result<u8, Error> {
-        self.source.peek().ok_or_else(|| {
-            Error::format(self.source.pos(), ParseError::incomplete("Expected value"))
-        })
+        self.source
+            .peek()
+            .ok_or_else(|| Error::expected_value(self.source.pos()))
     }
 
+    #[inline]
     fn string_tag(&self) -> Result<bool, Error> {
         let tag = self.tag()?;
         Ok(inline_string_len(tag).is_some()
@@ -232,12 +260,10 @@ impl<'de> Deserializer<'de> {
             || matches!(Marker::try_from(tag), Ok(Marker::String | Marker::DictRef)))
     }
 
+    #[inline]
     fn check_key(&self) -> Result<(), Error> {
         if !self.string_tag()? {
-            return Err(Error::format(
-                self.source.pos(),
-                ParseError::new("Expected string key"),
-            ));
+            return Err(Error::invalid(self.source.pos(), "Expected string key"));
         }
         Ok(())
     }
@@ -248,14 +274,12 @@ impl<'de> Deserializer<'de> {
             Marker::try_from(tag),
             Ok(Marker::ArrayEnd | Marker::ObjectEnd | Marker::RecordEnd)
         ) {
-            return Err(Error::format(
-                self.source.pos(),
-                ParseError::new("Unexpected delimiter"),
-            ));
+            return Err(Error::invalid(self.source.pos(), "Unexpected delimiter"));
         }
         Ok(tag)
     }
 
+    #[inline]
     fn seed<S: DeserializeSeed<'de>>(&mut self, seed: S, key: bool) -> Result<S::Value, Error> {
         if let Some(error) = &self.first_error {
             return Err(error.clone());
@@ -276,10 +300,7 @@ impl<'de> Deserializer<'de> {
 
     fn open(&mut self) -> Result<(), Error> {
         if self.depth == MAX_DEPTH {
-            return Err(Error {
-                cause: Cause::Limit,
-                pos: Some(self.source.pos()),
-            });
+            return Err(Error::limit(self.source.pos()));
         }
         self.source.next_byte();
         self.depth += 1;
@@ -442,6 +463,7 @@ struct Array<'a, 'de> {
 
 impl<'de> de::SeqAccess<'de> for Array<'_, 'de> {
     type Error = Error;
+    #[inline]
     fn next_element_seed<S: DeserializeSeed<'de>>(
         &mut self,
         seed: S,
@@ -461,6 +483,7 @@ struct Object<'a, 'de> {
 
 impl<'de> de::MapAccess<'de> for Object<'_, 'de> {
     type Error = Error;
+    #[inline]
     fn next_key_seed<S: DeserializeSeed<'de>>(
         &mut self,
         seed: S,
@@ -474,6 +497,7 @@ impl<'de> de::MapAccess<'de> for Object<'_, 'de> {
         self.pending = true;
         self.de.seed(seed, true).map(Some)
     }
+    #[inline]
     fn next_value_seed<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<S::Value, Error> {
         if !self.pending {
             return Err(self.de.remember(Error::custom("expected map key")));
