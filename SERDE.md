@@ -122,3 +122,51 @@ tag first or last. Separately, the [counting callback control](benches/streaming
 (`streaming/small/feed/4096`, 8,192 elements) measured 866 µs at the Tokio-only
 pin `b6af7bb` and 754 µs at `6b5672e` with both features. It does not construct
 the typed output.
+
+### Nested dispatch comparison
+
+The [fixtures and internally tagged derive (D)](benches/strings/typed/dispatch.rs),
+[manual callbacks (M)](benches/strings/typed/dispatch/manual.rs) and
+[hybrid visitors (H)](benches/strings/typed/dispatch/hybrid.rs) use identical
+input per shape. Small has 1,024 roots (512 notes and 512 collections of eight
+children, 4,096 children total; 136,986 bytes). Large has one collection of
+8,192 children (197,909 bytes). The [harness](benches/strings/typed.rs) checks
+full owned values and end offsets before timing. Each iteration includes fresh
+decoder setup, 64 KiB in-memory refills, output construction, `finish()` and
+drop, excluding fixture generation and [validation](benches/strings/typed/dispatch/checks.rs).
+
+Revision `45cb557`, rustc 1.95.0, Xeon w7-3465X pinned to CPU 12. Run once per
+path in each order (M/D/H, D/H/M, H/M/D), substituting `manual`, `derive` or
+`hybrid` for `PATH` (1 s warm-up, 2 s measurement, 10 samples per case):
+
+```sh
+taskset -c 12 cargo bench --locked --features serde,tokio --bench au_bench -- \
+  '^typed/dispatch/(small|large)/PATH$' --warm-up-time 1 --measurement-time 2 --sample-size 10
+```
+
+Throughput uses encoded bytes and the median of the three run medians.
+Independent allocation measurements per decode include reallocations in calls
+and their full new sizes in requested bytes, not peak memory.
+
+| Shape/path | Run medians (µs) | Median (µs) | MiB/s | Calls | Requested bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Small M | 670.994, 666.549, 671.662 | 670.994 | 194.696 | 4,305 | 2,078,740 |
+| Small D | 1959.959, 1986.625, 1958.070 | 1959.959 | 66.654 | 14,033 | 4,263,252 |
+| Small H | 844.768, 841.974, 843.489 | 843.489 | 154.881 | 4,305 | 2,078,740 |
+| Large M | 996.751, 982.688, 996.281 | 996.281 | 189.445 | 5,487 | 2,609,289 |
+| Large D | 3645.575, 3690.935, 3610.876 | 3645.575 | 51.773 | 21,873 | 6,454,345 |
+| Large H | 1244.124, 1246.300, 1255.820 | 1246.300 | 151.441 | 5,487 | 2,609,289 |
+
+Time gaps (A/B means A minus B in µs and as a percentage of B):
+
+| Shape | D/M | H/M | H/D |
+| --- | ---: | ---: | ---: |
+| Small | +1288.965 (+192.10%) | +172.495 (+25.71%) | −1116.470 (−56.96%) |
+| Large | +2649.294 (+265.92%) | +250.018 (+25.10%) | −2399.276 (−65.81%) |
+
+On these inputs H matched M's allocation totals but took about 25% longer.
+Both require `timestamp` then `kind` at the root and `kind` first in each
+child. M maintains a callback state machine and field validation. H derives
+payloads but still needs visitors, per-variant glue and duplicate checks for
+already consumed keys. D needs no custom dispatch and accepts arbitrary field
+order, at the cost of buffering here. The timing comparison covers early tags only.
