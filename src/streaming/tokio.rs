@@ -129,7 +129,17 @@ impl<R: AsyncRead + Unpin> AsyncReader<R> {
 
 #[cfg(feature = "serde")]
 impl<R: AsyncRead + Unpin> AsyncReader<R> {
+    /// Select variants by a field such as `"kind"` in each enum object, including
+    /// nested ones. Use ordinary derived enums without `#[serde(tag)]`.
+    /// See [`StreamDecoder::with_enum_tag`] for supported shapes and defaults.
+    #[must_use]
+    pub fn with_enum_tag(mut self, tag: &'static str) -> Self {
+        self.decoder = self.decoder.with_enum_tag(tag);
+        self
+    }
+
     /// Like [`StreamDecoder::next_deserialized`], refilling until a record or temporary EOF.
+    /// On [`Step::NeedMore`], wait for more input or call [`Self::finish`] at final EOF.
     /// As with [`Self::next_scoped`], dropping a pending future keeps partial input.
     ///
     /// With `serde` and `tokio`, both methods can share a reader. Here the first
@@ -159,8 +169,8 @@ impl<R: AsyncRead + Unpin> AsyncReader<R> {
     }
 
     /// Like [`StreamDecoder::next_scoped`], refilling until a record or temporary EOF.
-    /// Inspection and publication happen in the same poll. Cancelling a pending
-    /// call retains partial input and never invokes `inspect`.
+    /// Borrows stay inside `inspect`; no borrow of the value crosses `.await`.
+    /// Cancelling a pending call retains partial input and never invokes `inspect`.
     /// See [`Self::next_deserialized`] for an example using both methods.
     pub async fn next_scoped<T>(
         &mut self,

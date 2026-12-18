@@ -70,6 +70,208 @@ fn framed(payload: &[u8]) -> StreamDecoder {
     decoder
 }
 
+#[derive(Debug, Deserialize, PartialEq)]
+enum Message {
+    #[serde(alias = "batch")]
+    Group(Group),
+    Leaf {
+        text: String,
+    },
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    time: u64,
+    children: Vec<Message>,
+}
+
+const LEAF: &[u8] = b"\x0d$type$Leaf$text!x\x0e";
+
+#[test]
+fn inline_object_keeps_string_unit_fields() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    enum Status {
+        Ready,
+    }
+    #[derive(Debug, Deserialize, PartialEq)]
+    enum Event {
+        Update { status: Status },
+    }
+    let mut d = framed(b"\x0d&status%Ready$type&Update\x0e").with_enum_tag("type");
+    assert_eq!(
+        d.next_deserialized().unwrap(),
+        Step::Value(Event::Update {
+            status: Status::Ready
+        })
+    );
+}
+
+#[test]
+fn inline_late_name_error_points_to_discriminator_value() {
+    let data = b"\x0d$text!x$type!Z\x0e";
+    let mut d = framed(data).with_enum_tag("type");
+    let err = d.next_deserialized::<Message>().unwrap_err();
+    assert_eq!(err.kind(), Data);
+    let expected = frame_bytes(data)
+        .windows(2)
+        .position(|w| w == b"!Z")
+        .unwrap();
+    assert_eq!(err.position(), expected);
+}
+
+#[test]
+fn inline_nested_prefix_and_default_external_tagging() {
+    let data =
+        b"\x0d$time\x04\x07\0\0\0\0\0\0\0(children\x0b\x0d$text!x$type$Leaf\x0e\x0c$type%batch\x0e";
+    let leaf = Message::Leaf { text: "x".into() };
+    assert_eq!(
+        framed(b"\x0d$Leaf\x0d$text!x\x0e\x0e")
+            .next_deserialized()
+            .unwrap(),
+        Step::Value(Message::Leaf { text: "x".into() })
+    );
+    assert!(framed(LEAF).next_deserialized::<Message>().is_err());
+    let mut d = framed(data).with_enum_tag("type");
+    assert_eq!(
+        d.next_deserialized().unwrap(),
+        Step::Value(Message::Group(Group {
+            time: 7,
+            children: vec![leaf]
+        }))
+    );
+    d.finish().unwrap();
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+enum Borrowed<'a> {
+    Leaf { text: &'a str },
+}
+
+#[test]
+fn inline_scoped_borrows_and_latches_errors() {
+    let mut decoder = framed(b"\x0d$text!x!k$Leaf\x0e").with_enum_tag("k");
+    let step = decoder
+        .next_scoped(|v| {
+            let Borrowed::Leaf { text } = v.deserialize()?;
+            assert_eq!(text, "x");
+            assert_eq!(
+                v.deserialize::<Message>()?,
+                Message::Leaf { text: text.into() }
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(step, Step::Value(()));
+    for (data, kind) in [
+        (&b"\x0d$text!x\x0e"[..], Data),
+        (b"\x0d$type\0$text!x\x0e", Data),
+        (b"\x0d$type!Z$text!x\x0e", Data),
+        (b"\x0d$text!x$type$Leaf$type\0\x0e", Data),
+        (b"\x0d$type$Leaf$text!x$text!y\x0e", Data),
+        (b"\x0d$type$Leaf$text!x!z\x80\x0e", Format),
+        (b"\x0d$type$Leaf$text!x!z\x0b\x0e", Format),
+        (b"\x0d!z\x80$type$Leaf$text!x\x0e", Format),
+        (b"\x0d$type%Group$time\x61(children\x0b\x0c!z\0\x0e", Data),
+        (
+            b"\x0d$type%Group$time\x61(children\x0b\x0d$type$Leaf$text!x$type\0\x0e\x0c\x0e",
+            Data,
+        ),
+    ] {
+        let mut d = framed(data).with_enum_tag("type");
+        let start = d.position();
+        let error = d
+            .next_scoped(|v| {
+                let err = v.deserialize::<Message>().unwrap_err();
+                assert_eq!(
+                    v.deserialize::<serde::de::IgnoredAny>()
+                        .unwrap_err()
+                        .position(),
+                    err.position()
+                );
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), kind, "{data:?}");
+        assert_eq!(d.position(), start);
+    }
+}
+
+#[test]
+fn inline_duplicate_dictionary_key_and_prefix_limit() {
+    // Dictionary entry 0 is "x". Mix it with an explicit spelling of the same key.
+    let mut input = [CLEAR, ADD, b"V\x09\0\0\0"].concat();
+    let frame = frame_bytes(b"\x0d\x80$Leaf$text!y!x\0\x0e");
+    input.extend_from_slice(&frame[CLEAR.len() + 5..]);
+    let mut d = StreamDecoder::new(128).unwrap().with_enum_tag("x");
+    d.feed(&input).unwrap();
+    assert_eq!(
+        d.next_deserialized::<Message>().unwrap(),
+        Step::DictionaryClear
+    );
+    assert_eq!(
+        d.next_deserialized::<Message>().unwrap(),
+        Step::DictionaryAdd
+    );
+    assert!(
+        d.next_deserialized::<Message>()
+            .unwrap_err()
+            .message()
+            .contains("duplicate")
+    );
+
+    let mut data = b"\x0d!z".to_vec();
+    data.extend([0x0b; 256]);
+    data.extend([0x0c; 256]);
+    data.extend(b"$type$Leaf$text!y\x0e");
+    assert_eq!(
+        framed(&data)
+            .with_enum_tag("type")
+            .next_deserialized::<Message>()
+            .unwrap_err()
+            .kind(),
+        Limit
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn async_inline_owned_and_scoped() {
+    use au::streaming::tokio::AsyncReader;
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let frame = frame_bytes(LEAF);
+            let input = [frame.as_slice(), &frame].concat();
+            let mut reader = AsyncReader::new(input.as_slice(), 3, 128)
+                .unwrap()
+                .with_enum_tag("type");
+            assert_eq!(
+                reader.next_deserialized::<Message>().await.unwrap(),
+                Step::DictionaryClear
+            );
+            assert_eq!(
+                reader.next_deserialized().await.unwrap(),
+                Step::Value(Message::Leaf { text: "x".into() })
+            );
+            assert_eq!(
+                reader.next_deserialized::<Message>().await.unwrap(),
+                Step::DictionaryClear
+            );
+            assert_eq!(
+                reader
+                    .next_scoped(|v| Ok(
+                        v.deserialize::<Borrowed>()? == Borrowed::Leaf { text: "x" }
+                    ))
+                    .await
+                    .unwrap(),
+                Step::Value(true)
+            );
+        });
+}
+
 #[derive(Deserialize)]
 struct Tag<'a> {
     kind: &'a str,

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 const OFFSET: usize = 321;
 
 fn read<'de, T: Deserialize<'de>>(input: &'de [u8], dict: &'de Dict) -> Result<T, Error> {
-    decode(BufferByteSource::with_offset(input, OFFSET), dict)
+    decode(BufferByteSource::with_offset(input, OFFSET), dict, None)
 }
 
 #[derive(Debug, PartialEq)]

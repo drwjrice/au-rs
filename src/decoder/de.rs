@@ -12,6 +12,8 @@ const MAX_DEPTH: usize = 256;
 #[cfg(test)]
 mod tests;
 
+mod inline;
+
 #[derive(Clone, Debug)]
 enum Cause {
     Format(ParseError),
@@ -106,6 +108,7 @@ impl de::Error for Error {
 }
 
 struct Deserializer<'de> {
+    enum_tag: Option<&'static str>,
     source: BufferByteSource<'de>,
     dict: &'de Dict,
     first_error: Option<Error>,
@@ -116,17 +119,20 @@ struct Deserializer<'de> {
 pub(crate) fn deserialize<'de, T: Deserialize<'de>>(
     source: BufferByteSource<'de>,
     dict: &'de Dict,
+    enum_tag: Option<&'static str>,
 ) -> Result<T, ParseError> {
     let start = source.pos();
-    decode(source, dict).map_err(|error| error.into_parse_error(start))
+    decode(source, dict, enum_tag).map_err(|error| error.into_parse_error(start))
 }
 
 fn decode<'de, T: Deserialize<'de>>(
     source: BufferByteSource<'de>,
     dict: &'de Dict,
+    enum_tag: Option<&'static str>,
 ) -> Result<T, Error> {
     let start = source.pos();
     let mut de = Deserializer {
+        enum_tag,
         source,
         dict,
         first_error: None,
@@ -689,7 +695,13 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        self.enumeration(visitor).map_err(|e| self.remember(e))
+        match self.enum_tag {
+            Some(tag) if self.source.peek() == Some(Marker::ObjectStart as u8) => {
+                self.inline_enum(tag, visitor)
+            }
+            _ => self.enumeration(visitor),
+        }
+        .map_err(|e| self.remember(e))
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {

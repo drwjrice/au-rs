@@ -77,10 +77,11 @@ The `AuWriter` API is fluent and supports scalars (`value_i64`, `value_f64`,
 
 ### Decoding
 
-For typed decoding, enable `serde` on `au` (also `tokio` for async input).
-Use `next_deserialized` for owned records or `next_scoped` to inspect borrowed
-fields before deciding whether to decode the full target. See the [Serde guide](SERDE.md)
-for derive setup, runnable examples, compatibility and [measurements](SERDE.md#decoder-benchmarks).
+For typed decoding, start with the [Serde guide and complete example](SERDE.md).
+Enable `serde` on `au` (also `tokio` for async input). Use `next_deserialized`
+to keep owned values or `next_scoped` to inspect borrowed fields. If objects
+identify their variant with a field like `"kind":"Note"`, use
+`with_enum_tag("kind")` with an ordinary derived enum, without `#[serde(tag)]`.
 
 For push-based decoding, implement a [`ValueHandler`](src/handler.rs), wrap
 it in an [`AuRecordHandler`](src/record_handler.rs) (which resolves dictionary

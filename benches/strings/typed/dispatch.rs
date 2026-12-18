@@ -1,7 +1,7 @@
 use super::*;
 
 mod checks;
-mod hybrid;
+mod inline;
 mod manual;
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -111,11 +111,19 @@ fn derived(data: &[u8]) -> Option<Output<Root>> {
 pub(super) fn bench(group: &mut BenchmarkGroup<'_, WallTime>) {
     checks::validate(manual::decode);
     checks::validate(derived);
-    checks::validate(hybrid::decode);
+    checks::validate(checks::inline_values);
     checks::late_tags();
     // Contrast frequent root dispatch with child dispatch in one large collection.
     for (shape, roots, width) in [("small", 1024, 8), ("large", 1, 8192)] {
         let (data, expected) = fixture(roots, width);
+        let (actual, end) = checks::inline_values(&data).unwrap();
+        assert_eq!(end, data.len());
+        assert_eq!(actual, expected);
+        drop(actual);
+        group.throughput(Throughput::Bytes(data.len() as u64));
+        group.bench_function(format!("dispatch/{shape}/inline"), |b| {
+            b.iter(|| inline::decode(&data).unwrap())
+        });
         case(
             group,
             &format!("dispatch/{shape}/manual"),
@@ -129,13 +137,6 @@ pub(super) fn bench(group: &mut BenchmarkGroup<'_, WallTime>) {
             &data,
             &expected,
             |input| derived(input).unwrap(),
-        );
-        case(
-            group,
-            &format!("dispatch/{shape}/hybrid"),
-            &data,
-            &expected,
-            |input| hybrid::decode(input).unwrap(),
         );
     }
 }

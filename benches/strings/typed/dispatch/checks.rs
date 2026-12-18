@@ -1,5 +1,31 @@
 use super::*;
 
+// Untimed comparison only; timed inline decoding returns its own Vec directly.
+pub(super) fn inline_values(data: &[u8]) -> Option<Output<Root>> {
+    use inline::{Collection, Event, Item, Note, Point, Text};
+    use std::alloc::Layout;
+    assert_eq!(Layout::new::<Event>(), Layout::new::<Root>());
+    assert_eq!(Layout::new::<Item>(), Layout::new::<Child>());
+    let (values, end) = inline::decode(data)?;
+    let roots = values
+        .into_iter()
+        .map(|event| match event {
+            Event::Note(Note { timestamp, text }) => Root::Note { timestamp, text },
+            Event::Collection(Collection { timestamp, items }) => Root::Collection {
+                timestamp,
+                items: items
+                    .into_iter()
+                    .map(|item| match item {
+                        Item::Text(Text { text }) => Child::Text { text },
+                        Item::Point(Point { x, y, label }) => Child::Point { x, y, label },
+                    })
+                    .collect(),
+            },
+        })
+        .collect();
+    Some((roots, end))
+}
+
 fn root(fields: impl Fn(&mut AuWriter)) -> Vec<u8> {
     encode(1, |w, _| {
         w.map(&fields);
@@ -156,8 +182,9 @@ pub(super) fn validate(decode: impl Fn(&[u8]) -> Option<Output<Root>>) {
 pub(super) fn late_tags() {
     let check = |data: Vec<u8>, expected: Root| {
         assert!(manual::decode(&data).is_none());
-        assert!(hybrid::decode(&data).is_none());
-        assert_eq!(derived(&data), Some((vec![expected], data.len())));
+        let expected = Some((vec![expected], data.len()));
+        assert_eq!(derived(&data), expected);
+        assert_eq!(inline_values(&data), expected);
     };
     check(
         root(|w| {

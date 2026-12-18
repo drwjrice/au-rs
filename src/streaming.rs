@@ -74,6 +74,7 @@ pub enum Step<T> {
 /// A bounded AU payload lent by [`StreamDecoder::next_scoped`].
 #[cfg(feature = "serde")]
 pub struct Value<'de> {
+    enum_tag: Option<&'static str>,
     source: BufferByteSource<'de>,
     dict: &'de crate::dictionary::Dict,
     validation: Validation,
@@ -96,7 +97,7 @@ impl<'de> Value<'de> {
         }
         let start = self.source.pos();
         let source = BufferByteSource::with_offset(self.source.remaining(), start);
-        let result = crate::decoder::deserialize(source, self.dict)
+        let result = crate::decoder::deserialize(source, self.dict, self.enum_tag)
             .map_err(|error| DecodeError::from_parse(error, start));
         self.validation = match &result {
             Ok(_) => Validation::Valid,
@@ -107,6 +108,8 @@ impl<'de> Value<'de> {
 }
 
 pub struct StreamDecoder {
+    #[cfg(feature = "serde")]
+    enum_tag: Option<&'static str>,
     // Length tracks initialized storage; only input[cursor..end] is pending.
     input: Vec<u8>,
     cursor: usize,
@@ -165,6 +168,8 @@ impl StreamDecoder {
             return Err(invalid_limit());
         }
         Ok(Self {
+            #[cfg(feature = "serde")]
+            enum_tag: None,
             input: Vec::new(),
             cursor: 0,
             end: 0,
@@ -328,6 +333,8 @@ impl StreamDecoder {
     }
 
     /// Decode one record, returning an owned value only after full validation.
+    /// For borrowed fields use [`Self::next_scoped`]. For enum objects with a
+    /// discriminator field see [`Self::with_enum_tag`].
     /// Drain to [`Step::NeedMore`] before refilling or checking [`Self::finish`].
     /// Errors latch across APIs and leave the cursor at the failed record.
     /// Side effects of custom visitors cannot be rolled back.
@@ -368,7 +375,28 @@ impl StreamDecoder {
     pub fn next_deserialized<T: serde::de::DeserializeOwned>(
         &mut self,
     ) -> Result<Step<T>, DecodeError> {
-        self.next_typed(|source, dict| crate::decoder::deserialize(source, dict))
+        let tag = self.enum_tag;
+        self.next_typed(|source, dict| crate::decoder::deserialize(source, dict, tag))
+    }
+
+    /// Select enum variants by a field inside each object. For example,
+    /// `with_enum_tag("kind")` reads `{"kind":"Note","text":"hello"}` instead
+    /// of the default `{"Note":{"text":"hello"}}`. Derive `Deserialize` without
+    /// `#[serde(tag)]`. Use struct variants or newtypes wrapping structs.
+    /// Strings still name unit variants.
+    ///
+    /// Choose one field name per decoder for owned and scoped reads, including
+    /// nested enums. AU looks for exactly one string field with that name in
+    /// any position; it never infers another name. Putting the field first
+    /// avoids rescanning. Serde sees the remaining fields in wire order.
+    ///
+    /// For an enum with a different field name, use e.g. `#[serde(tag = "type")]`.
+    /// Serde buffers that payload, so nested enums in it may miss this setting.
+    #[cfg(feature = "serde")]
+    #[must_use]
+    pub const fn with_enum_tag(mut self, tag: &'static str) -> Self {
+        self.enum_tag = Some(tag);
+        self
     }
 
     /// Inspect one complete value, or return a metadata step or `NeedMore`
@@ -418,8 +446,10 @@ impl StreamDecoder {
         &mut self,
         inspect: impl for<'de> FnOnce(&mut Value<'de>) -> Result<R, DecodeError>,
     ) -> Result<Step<R>, DecodeError> {
+        let enum_tag = self.enum_tag;
         self.next_typed(|source, dict| {
             let mut payload = Value {
+                enum_tag,
                 source,
                 dict,
                 validation: Validation::Unread,
@@ -430,7 +460,11 @@ impl StreamDecoder {
             }
             let result = result.map_err(DecodeError::into_parse)?;
             if let Validation::Unread = payload.validation {
-                crate::decoder::deserialize::<serde::de::IgnoredAny>(payload.source, dict)?;
+                crate::decoder::deserialize::<serde::de::IgnoredAny>(
+                    payload.source,
+                    dict,
+                    enum_tag,
+                )?;
             }
             Ok(result)
         })
