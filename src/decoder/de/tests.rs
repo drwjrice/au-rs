@@ -111,6 +111,37 @@ fn scalars() {
 }
 
 #[test]
+fn float_hint_preserves_wire_visits_and_latches_operand_errors() {
+    #[derive(Debug)]
+    struct FloatHint<'a>(Any<'a>);
+
+    impl<'de> Deserialize<'de> for FloatHint<'de> {
+        fn deserialize<D: de::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            Ok(Self(de.deserialize_f32(Probe).unwrap_or(Any::Unit)))
+        }
+    }
+
+    let dict = Dict::new(0);
+    let timestamp = fixed(Marker::Timestamp, u64::MAX);
+    let truncated = [Marker::Double as u8, 0];
+
+    let unsigned = read::<FloatHint>(&timestamp, &dict).unwrap();
+    let negative = read::<FloatHint>(&[0x41], &dict).unwrap();
+    let text = read::<FloatHint>(&[0x21, b'x'], &dict).unwrap();
+    let error = read::<FloatHint>(&truncated, &dict).unwrap_err();
+    let single = read::<f32>(&[7, 32], &dict).unwrap();
+    let double = read::<f64>(&[0x7f], &dict).unwrap();
+
+    assert_eq!(unsigned.0, Any::Unsigned(u64::MAX));
+    assert_eq!(negative.0, Any::Signed(-1));
+    assert_eq!(text.0, Any::Text("x"));
+    assert!(matches!(error.cause, Cause::Format(e) if e.is_incomplete()));
+    assert_eq!(error.pos, Some(OFFSET + truncated.len()));
+    assert_eq!(single, -32.0);
+    assert_eq!(double, 31.0);
+}
+
+#[test]
 fn doubles() {
     let dict = Dict::new(0);
     for value in [-0.0, 1.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -165,6 +196,27 @@ fn borrowed_strings() {
             assert_eq!(error.pos, Some(OFFSET + input.len()));
         }
     }
+}
+
+#[test]
+fn identifier_hint_preserves_non_string_visits_and_caught_errors() {
+    #[derive(Debug)]
+    struct Identifier<'a>(Any<'a>);
+
+    impl<'de> Deserialize<'de> for Identifier<'de> {
+        fn deserialize<D: de::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            Ok(Self(de.deserialize_identifier(Probe).unwrap_or(Any::Unit)))
+        }
+    }
+
+    let dict = Dict::new(0);
+    assert_eq!(
+        read::<Identifier>(&[0x61], &dict).unwrap().0,
+        Any::Unsigned(1)
+    );
+    let error = read::<Identifier>(&[0x21, 255], &dict).unwrap_err();
+    assert!(matches!(error.cause, Cause::Data(_)));
+    assert_eq!(error.pos, Some(OFFSET + 2));
 }
 
 #[test]
@@ -280,6 +332,39 @@ fn object_depth_limit() {
     check_depth::<serde_json::Value>(prefix, 14);
     check_depth::<IgnoredAny>(prefix, 14);
     check_depth::<BTreeMap<String, IgnoredAny>>(prefix, 14);
+}
+
+#[test]
+fn container_hints_preserve_scalar_visits_and_latch_visitor_errors() {
+    #[derive(Debug)]
+    struct Hint<'a, const MAP: bool>(Any<'a>);
+
+    impl<'de, const MAP: bool> Deserialize<'de> for Hint<'de, MAP> {
+        fn deserialize<D: de::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            let result = if MAP {
+                de.deserialize_map(Probe)
+            } else {
+                de.deserialize_seq(Probe)
+            };
+            Ok(Self(result.unwrap_or(Any::Unit)))
+        }
+    }
+
+    let dict = Dict::new(0);
+    let array = [Marker::ArrayStart as u8, Marker::ArrayEnd as u8];
+    let object = [Marker::ObjectStart as u8, Marker::ObjectEnd as u8];
+
+    let seq = read::<Hint<false>>(&[0x61], &dict).unwrap();
+    let map = read::<Hint<true>>(&[1], &dict).unwrap();
+    let seq_error = read::<Hint<false>>(&array, &dict).unwrap_err();
+    let map_error = read::<Hint<true>>(&object, &dict).unwrap_err();
+
+    assert_eq!(seq.0, Any::Unsigned(1));
+    assert_eq!(map.0, Any::Bool(true));
+    for error in [seq_error, map_error] {
+        assert!(matches!(error.cause, Cause::Data(_)));
+        assert_eq!(error.pos, Some(OFFSET + 1));
+    }
 }
 
 #[test]

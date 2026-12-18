@@ -169,80 +169,135 @@ impl<'de> Deserializer<'de> {
         Error::format(pos, error)
     }
 
-    fn scalar<V: Visitor<'de>>(&mut self, visitor: V, bytes: bool) -> Result<V::Value, Error> {
+    #[inline]
+    fn raw_string(&mut self) -> Result<Option<&'de [u8]>, Error> {
+        let tag = self.tag()?;
         let source = &mut self.source;
         let start = source.pos();
-        let end = source.end_pos();
-        let parse = |error: ParseError| {
-            Error::format(if error.is_incomplete() { end } else { start }, error)
-        };
-        let tag = source
-            .next_byte()
-            .ok_or_else(|| Error::expected_value(end))?;
         let raw = if let Some(index) = small_dict_ref(tag) {
-            self.dict.at(index).map_err(parse)?
-        } else if tag & SMALL_INT_NEGATIVE != 0 {
+            source.next_byte();
+            self.dict.at(index)
+        } else if let Some(len) = inline_string_len(tag) {
+            source.next_byte();
+            source.read_bytes(len)
+        } else if matches!(Marker::try_from(tag), Ok(Marker::String | Marker::DictRef)) {
+            source.next_byte();
+            let operand =
+                read_string_operand(source).map_err(|e| Self::operand_error(source, e))?;
+            if tag == Marker::DictRef as u8 {
+                self.dict.at(operand)
+            } else {
+                source.read_bytes(operand)
+            }
+        } else {
+            return Ok(None);
+        }
+        .map_err(|e| {
+            Error::format(
+                if e.is_incomplete() {
+                    source.end_pos()
+                } else {
+                    start
+                },
+                e,
+            )
+        })?;
+        Ok(Some(raw))
+    }
+
+    #[inline]
+    fn text(&mut self) -> Result<Option<&'de str>, Error> {
+        let tag = self.tag()?;
+        let source = &mut self.source;
+        let start = source.pos();
+        let raw = if let Some(index) = small_dict_ref(tag) {
+            source.next_byte();
+            self.dict.at(index)
+        } else if let Some(len) = inline_string_len(tag) {
+            source.next_byte();
+            source.read_bytes(len)
+        } else if matches!(Marker::try_from(tag), Ok(Marker::String | Marker::DictRef)) {
+            source.next_byte();
+            let operand =
+                read_string_operand(source).map_err(|e| Self::operand_error(source, e))?;
+            if tag == Marker::DictRef as u8 {
+                self.dict.at(operand)
+            } else {
+                source.read_bytes(operand)
+            }
+        } else {
+            return Ok(None);
+        }
+        .map_err(|e| {
+            Error::format(
+                if e.is_incomplete() {
+                    source.end_pos()
+                } else {
+                    start
+                },
+                e,
+            )
+        })?;
+        std::str::from_utf8(raw).map(Some).map_err(Error::custom)
+    }
+
+    fn scalar<V: Visitor<'de>>(&mut self, visitor: V, bytes: bool) -> Result<V::Value, Error> {
+        if let Some(raw) = self.raw_string()? {
+            if bytes {
+                if self.key {
+                    std::str::from_utf8(raw).map_err(Error::custom)?;
+                }
+                return visitor.visit_borrowed_bytes(raw);
+            }
+            return visitor.visit_borrowed_str(std::str::from_utf8(raw).map_err(Error::custom)?);
+        }
+        let tag = self.tag()?;
+        match Marker::try_from(tag) {
+            Ok(Marker::Null) => {
+                self.source.next_byte();
+                visitor.visit_unit()
+            }
+            Ok(Marker::True | Marker::False) => {
+                self.source.next_byte();
+                visitor.visit_bool(tag == Marker::True as u8)
+            }
+            Ok(Marker::ArrayStart | Marker::ObjectStart) => {
+                self.source.next_byte();
+                Err(Error::custom("expected scalar"))
+            }
+            _ => self.number(visitor, tag),
+        }
+    }
+
+    fn number<V: Visitor<'de>>(&mut self, visitor: V, tag: u8) -> Result<V::Value, Error> {
+        let source = &mut self.source;
+        let start = source.pos();
+        source.next_byte();
+        if tag & SMALL_INT_NEGATIVE != 0 {
             let n = tag & 0x1f;
             return if tag >= SMALL_INT_POSITIVE || n == 0 {
                 visitor.visit_u64(n.into())
             } else {
                 visitor.visit_i64(-i64::from(n))
             };
-        } else if let Some(len) = inline_string_len(tag) {
-            source.read_bytes(len).map_err(parse)?
-        } else {
-            match Marker::try_from(tag) {
-                Ok(Marker::Null) => return visitor.visit_unit(),
-                Ok(Marker::True | Marker::False) => {
-                    return visitor.visit_bool(tag == Marker::True as u8);
-                }
-                Ok(Marker::Double) => {
-                    return visitor.visit_f64(read_double(source).map_err(parse)?);
-                }
-                Ok(Marker::Timestamp | Marker::PosInt64) => {
-                    return visitor.visit_u64(read_le_u64(source).map_err(parse)?);
-                }
-                Ok(Marker::Varint) => {
-                    return visitor.visit_u64(
-                        read_varint(source).map_err(|e| Self::operand_error(source, e))?,
-                    );
-                }
-                Ok(Marker::NegVarint | Marker::NegInt64) => {
-                    let magnitude = if tag == Marker::NegVarint as u8 {
-                        read_varint(source)
-                    } else {
-                        read_le_u64(source)
-                    }
-                    .map_err(|e| Self::operand_error(source, e))?;
-                    if magnitude == 0 {
-                        return visitor.visit_u64(0);
-                    }
-                    let n = i64::try_from(-i128::from(magnitude))
-                        .map_err(|_| Error::invalid(start, "Signed int overflows i64"))?;
-                    return visitor.visit_i64(n);
-                }
-                Ok(Marker::DictRef) => self
-                    .dict
-                    .at(read_string_operand(source).map_err(|e| Self::operand_error(source, e))?)
-                    .map_err(parse)?,
-                Ok(Marker::String) => {
-                    let len =
-                        read_string_operand(source).map_err(|e| Self::operand_error(source, e))?;
-                    source.read_bytes(len).map_err(parse)?
-                }
-                Ok(Marker::ArrayStart | Marker::ObjectStart) => {
-                    return Err(Error::custom("expected scalar"));
-                }
-                _ => return Err(Error::unexpected_marker(start, tag)),
-            }
-        };
-        if bytes {
-            if self.key {
-                std::str::from_utf8(raw).map_err(Error::custom)?;
-            }
-            return visitor.visit_borrowed_bytes(raw);
         }
-        visitor.visit_borrowed_str(std::str::from_utf8(raw).map_err(Error::custom)?)
+        let magnitude = match Marker::try_from(tag) {
+            Ok(Marker::Double) => {
+                let value = read_double(source).map_err(|e| Self::operand_error(source, e))?;
+                return visitor.visit_f64(value);
+            }
+            Ok(Marker::Timestamp | Marker::PosInt64 | Marker::NegInt64) => read_le_u64(source),
+            Ok(Marker::Varint | Marker::NegVarint) => read_varint(source),
+            _ => return Err(Error::unexpected_marker(start, tag)),
+        }
+        .map_err(|e| Self::operand_error(source, e))?;
+        if magnitude != 0 && (tag == Marker::NegVarint as u8 || tag == Marker::NegInt64 as u8) {
+            let n = i64::try_from(-i128::from(magnitude))
+                .map_err(|_| Error::invalid(start, "Signed int overflows i64"))?;
+            visitor.visit_i64(n)
+        } else {
+            visitor.visit_u64(magnitude)
+        }
     }
 
     #[inline]
@@ -507,6 +562,15 @@ impl<'de> de::MapAccess<'de> for Object<'_, 'de> {
     }
 }
 
+// Preserve the wire type: Serde visitors handle sign, width and integer-to-float conversions.
+macro_rules! deserialize_numbers {
+    ($($method:ident),+) => {$(
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+            self.deserialize_u64(visitor)
+        }
+    )+};
+}
+
 impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     type Error = Error;
 
@@ -517,6 +581,23 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             _ => self.scalar(visitor, false),
         }
         .map_err(|e| self.remember(e))
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.text() {
+            Ok(Some(text)) => visitor.visit_borrowed_str(text),
+            Ok(None) => return self.deserialize_any(visitor),
+            Err(error) => Err(error),
+        }
+        .map_err(|e| self.remember(e))
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_str(visitor)
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -547,10 +628,59 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             .map_err(|e| self.remember(e))
     }
 
-    // Serde's integer visitors check sign and target width directly from i64/u64.
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        unit unit_struct identifier seq map
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let tag = self.tag().map_err(|e| self.remember(e))?;
+        if !(SMALL_INT_NEGATIVE..0x80).contains(&tag)
+            && !matches!(
+                Marker::try_from(tag),
+                Ok(Marker::Double
+                    | Marker::Timestamp
+                    | Marker::Varint
+                    | Marker::NegVarint
+                    | Marker::PosInt64
+                    | Marker::NegInt64)
+            )
+        {
+            return self.deserialize_any(visitor);
+        }
+        self.number(visitor, tag).map_err(|e| self.remember(e))
+    }
+
+    deserialize_numbers! {
+        deserialize_i8, deserialize_i16, deserialize_i32, deserialize_i64, deserialize_i128,
+        deserialize_u8, deserialize_u16, deserialize_u32, deserialize_u128,
+        deserialize_f32, deserialize_f64
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let tag = self.tag().map_err(|e| self.remember(e))?;
+        if !matches!(Marker::try_from(tag), Ok(Marker::True | Marker::False)) {
+            return self.deserialize_any(visitor);
+        }
+        self.source.next_byte();
+        visitor
+            .visit_bool(tag == Marker::True as u8)
+            .map_err(|e| self.remember(e))
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        if self.source.peek() != Some(Marker::Null as u8) {
+            return self.deserialize_any(visitor);
+        }
+        self.source.next_byte();
+        visitor.visit_unit().map_err(|e| self.remember(e))
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.deserialize_unit(visitor)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -566,6 +696,20 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         self.skip()
             .and_then(|()| visitor.visit_unit())
             .map_err(|e| self.remember(e))
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        if self.source.peek() != Some(Marker::ArrayStart as u8) {
+            return self.deserialize_any(visitor);
+        }
+        self.array(visitor, None).map_err(|e| self.remember(e))
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        if self.source.peek() != Some(Marker::ObjectStart as u8) {
+            return self.deserialize_any(visitor);
+        }
+        self.object(visitor).map_err(|e| self.remember(e))
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Error> {
@@ -591,6 +735,6 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         if self.value_tag().map_err(|e| self.remember(e))? != Marker::ObjectStart as u8 {
             return Err(self.remember(Error::custom("expected object")));
         }
-        self.deserialize_any(visitor)
+        self.object(visitor).map_err(|e| self.remember(e))
     }
 }
