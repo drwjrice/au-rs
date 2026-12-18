@@ -77,7 +77,12 @@ The `AuWriter` API is fluent and supports scalars (`value_i64`, `value_f64`,
 
 ### Decoding
 
-Decoding is push-based: you implement a [`ValueHandler`](src/handler.rs), wrap
+For typed decoding, enable `serde` on `au` (also `tokio` for async input).
+Use `next_deserialized` for owned records or `next_scoped` to inspect borrowed
+fields before deciding whether to decode the full target. See the [Serde guide](SERDE.md)
+for derive setup, runnable examples, compatibility and [measurements](SERDE.md#decoder-benchmarks).
+
+For push-based decoding, implement a [`ValueHandler`](src/handler.rs), wrap
 it in an [`AuRecordHandler`](src/record_handler.rs) (which resolves dictionary
 references), and drive the parser with `parse_stream`. Your handler's callbacks
 fire as each value is decoded — no intermediate representation is built unless
@@ -110,8 +115,8 @@ parse_stream(&mut source, &mut handler, /* expect_header = */ true).unwrap();
 ```
 
 The crate's integration tests include a `ValueHandler` that reconstructs each
-record as a `serde_json::Value` (see `tests/common/mod.rs`); it lives in the test
-tree only, so the library itself carries **no runtime dependencies**.
+record as a `serde_json::Value` (see `tests/common/mod.rs`). The library does
+not depend on `serde_json`; neither Serde nor Tokio is enabled by default.
 
 ### Incremental input
 

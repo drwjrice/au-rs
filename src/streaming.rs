@@ -334,12 +334,34 @@ impl StreamDecoder {
     ///
     /// ```
     /// use au::streaming::{Step, StreamDecoder};
-    /// let mut decoder = StreamDecoder::new(1024)?;
-    /// decoder.feed(b"C\x61\x0f\nV\x04\0\0\0\x03\x61\x0f\n")?;
-    /// assert_eq!(decoder.next_deserialized::<u8>()?, Step::DictionaryClear);
-    /// assert_eq!(decoder.next_deserialized::<u8>()?, Step::Value(1));
-    /// assert_eq!(decoder.next_deserialized::<u8>()?, Step::NeedMore);
-    /// decoder.finish()?;
+    /// #[derive(serde::Deserialize)]
+    /// struct Event { kind: String }
+    ///
+    /// let mut bytes = Vec::new();
+    /// au::encoder::AuEncoder::new().encode(
+    ///     |w| { w.map(|w| { w.kv_str("kind", "login"); }); },
+    ///     |dict, record| {
+    ///         bytes.extend_from_slice(dict);
+    ///         bytes.extend_from_slice(record);
+    ///         dict.len() + record.len()
+    ///     },
+    /// );
+    /// let mut input = bytes.as_slice();
+    /// let mut decoder = StreamDecoder::new(16 << 20)?;
+    /// let mut kinds = Vec::new();
+    /// loop {
+    ///     match decoder.next_deserialized::<Event>()? {
+    ///         Step::Value(event) => kinds.push(event.kind),
+    ///         Step::Header | Step::DictionaryClear | Step::DictionaryAdd => continue,
+    ///         Step::NeedMore => {
+    ///             if decoder.read_from(&mut input, 64 << 10)? == 0 {
+    ///                 decoder.finish()?; // finite input
+    ///                 break;
+    ///             }
+    ///         }
+    ///     }
+    /// }
+    /// assert_eq!(kinds, ["login"]);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[cfg(feature = "serde")]
@@ -360,8 +382,17 @@ impl StreamDecoder {
     /// let mut decoder = StreamDecoder::new(1024)?;
     /// decoder.feed(b"C\x61\x0f\nV\x04\0\0\0\x04\x21x\x0f\n")?;
     /// assert_eq!(decoder.next_scoped(|_| Ok(()))?, Step::DictionaryClear);
-    /// let step = decoder.next_scoped(|v| Ok(v.deserialize::<&str>()? == "x"))?;
-    /// assert_eq!(step, Step::Value(true));
+    /// let step = decoder.next_scoped(|v| {
+    ///     let name: &str = v.deserialize()?;
+    ///     if name == "x" {
+    ///         v.deserialize::<String>().map(Some) // second pass, owned result
+    ///     } else {
+    ///         Ok(None) // validated skip
+    ///     }
+    /// })?;
+    /// assert_eq!(step, Step::Value(Some(String::from("x"))));
+    /// assert_eq!(decoder.next_scoped(|_| Ok(()))?, Step::NeedMore);
+    /// decoder.finish()?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///

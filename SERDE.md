@@ -1,140 +1,124 @@
 # AU v1 typed decoding
 
-**Owned and scoped decoding are available synchronously and with Tokio.** The non-default `serde`
-feature enables Serde 1 independently of `tokio`. Derives and JSON comparisons
-are dev-only. Typed decoding reuses the callback readers' framing,
-dictionary and refill logic. A future serializer will use the same AU v1 wire
-format as the manual writer.
+`au::streaming::StreamDecoder` is always available. Enable `features = ["serde"]`
+on `au` for its typed methods, or `features = ["serde", "tokio"]` for typed
+methods on `au::streaming::tokio::AsyncReader` as well.
+Neither feature is enabled by default. `tokio` alone adds async callbacks only.
+For `#[derive(serde::Deserialize)]`, add `serde = { version = "1", features = ["derive"] }`
+to your own dependencies. AU doesn't enable derives or a Tokio runtime.
 
-## One record per step
+## Choose a reader
 
-`au::streaming::{StreamDecoder, Step, Value}` with `serde`:
+Run the examples with `cargo test --locked --all-features --doc`.
 
-```rust
-enum Step<T> { Header, DictionaryClear, DictionaryAdd, Value(T), NeedMore }
+| Capability | Runnable example or test |
+| --- | --- |
+| Sync owned record loop, borrowed inspection and optional second pass | [StreamDecoder rustdoc](src/streaming.rs#L330) |
+| Tokio owned and scoped steps through EOF (`rt` for the example) | [AsyncReader rustdoc](src/streaming/tokio.rs#L132) |
+| Late tags, duplicate versions, validated skips, refill and terminal errors | [Stream tests](tests/serde_stream.rs) |
+| Cancellation, offsets, temporary EOF and resume | [Tokio tests](tests/serde_stream.rs#L386) |
+| Numbers, bytes, tuples, maps, enums, buffered timestamps and depth | [Deserializer tests](src/decoder/de/tests.rs) |
 
-fn next_deserialized<T: DeserializeOwned>(&mut self) -> Result<Step<T>, DecodeError>;
-fn next_scoped<R>(&mut self, inspect: impl for<'de> FnOnce(&mut Value<'de>)
-    -> Result<R, DecodeError>) -> Result<Step<R>, DecodeError>;
-```
+Both readers return `au::streaming::Step<T>`. Count `Header`, `DictionaryClear`,
+`DictionaryAdd` and `Value(T)` as one record each. Subtract successive
+`decoder.position()` or `reader.decoder().position()` values for encoded sizes.
+`NeedMore` consumes no record.
 
-Count every step except `NeedMore` as one record. Measure encoded bytes by
-subtracting successive `decoder.position()` or `reader.decoder().position()`
-values (absolute byte offsets). `NeedMore` consumes no record. For finite input,
-drain to `NeedMore` and check `finish()` at EOF; a live source can resume later.
+- `next_deserialized::<T>()` decodes directly into a `DeserializeOwned` target.
+  Use it when you want every value or need to retain the result.
+- `next_scoped` calls a synchronous closure only for a complete value frame.
+  Each `value.deserialize::<T>()` starts at the same root. Inline and dictionary
+  borrows survive subsequent passes but cannot escape the closure. For example,
+  project a borrowed tag and version in any field order, then decode an owned
+  target only for matching records. That costs two passes for matches.
+  An untouched value is validated with `IgnoredAny`; even skipped subtrees are
+  checked for structure and references, not for your application schema.
 
-```rust
-// Sync, owned Event
-loop {
-    match decoder.next_deserialized::<Event>()? {
-        Step::Value(event) => events.push(event),
-        Step::Header | Step::DictionaryClear | Step::DictionaryAdd => metadata += 1,
-        Step::NeedMore => {
-            if decoder.read_from(&mut input, 65536)? == 0 {
-                decoder.finish()?;
-                break;
-            }
-        }
-    }
-}
-```
+**Wait for step success before publishing effects.** Visitors and closures can
+run before a late error. The decoder checks one complete root, no trailing
+payload and the terminator before returning a value. It cannot undo side effects.
 
-The higher-ranked closure runs only for a complete value frame. Its handle
-offers `deserialize<T: Deserialize<'de>>(&mut self)` from the start of the same
-bounded payload. Inline and dictionary borrows survive subsequent passes, but
-`R` cannot retain them. Targets and Serde buffering may still allocate. A
-successful decode needs no extra validation pass. An untouched value is checked
-with `IgnoredAny`. Suppressing a decode error cannot make the step succeed.
+## Refills and cancellation
 
-```rust
-#[derive(serde::Deserialize)]
-struct Tag<'a> { kind: &'a str, version: u32 }
+Sync: drain to `NeedMore`, then `read_from` or `feed` (honor the accepted byte
+count). Tokio: await either method; it refills until a record or a zero-byte
+read. Dropping a pending future retains partial input without running the
+visitor or closure. Once framed, decoding runs synchronously in the same poll
+through return; no borrow crosses `.await` and a large record can delay other tasks.
 
-// Sync, scoped projection in any field order, then optional second pass
-let step = decoder.next_scoped(|value| {
-    let tag: Tag<'_> = value.deserialize()?;
-    if tag.kind == "update" && tag.version == 1 {
-        value.deserialize::<Event>().map(Some)
-    } else {
-        Ok(None) // Step::Value(None): validated skip
-    }
-})?;
-```
+A zero-byte read can mean temporary EOF, even mid-record. Keep the reader and
+wait for more input before retrying. For finite input, call `finish()` after
+draining at final EOF. Its incomplete-tail check does not latch.
 
-With `serde` + `tokio`, `au::streaming::tokio::AsyncReader` handles refills
-until a record or temporary EOF (`Step::NeedMore`). Both methods return
-`Result<Step<T>, AsyncError>` from the same module: `AsyncError::Io` carries
-the refill error and `AsyncError::Decode` carries the latched `DecodeError`.
+## Value mapping and JSON compatibility
 
-```rust
-// Owned
-let step = reader.next_deserialized::<Event>().await?;
-// Scoped
-let step = reader.next_scoped(|value| {
-    let tag: Tag<'_> = value.deserialize()?;
-    Ok(tag.kind == "update")
-}).await?;
-```
+`is_human_readable()` is true. Direct decoding bypasses a JSON tree; check
+these differences before switching consumers.
 
-Pending refills can be cancelled and resumed. Once ready, decoding and the
-closure run synchronously, with no payload borrow across `.await` and no
-cancellation point before returning the step.
+| AU v1 | Serde |
+| --- | --- |
+| Null, boolean | Unit or `None`, and `bool`. Non-null options visit `Some`. |
+| Integer | `deserialize_any` gives nonnegative `u64` or negative `i64`. Integer targets, including `i128`/`u128`, check sign and range without a float intermediate. |
+| Double | Native `f64` including NaN and infinities, which a JSON conversion may replace with null. |
+| Inline or dictionary string | Strict UTF-8 for keys and text (including `deserialize_any`), no lossy replacement. Explicit byte visitors can borrow raw value bytes, even invalid UTF-8. |
+| Timestamp | `u64` nanoseconds. You can derive `Deserialize` on your own `struct Timestamp(u64);`. This also accepts plain integers; `deserialize_any` and Serde buffering lose marker identity. |
+| Array | Sequence or exact-length tuple, including mantissa/scale pairs. |
+| Object | Map or struct with string keys. Derives handle aliases, renames, defaults and unknown fields. |
 
-Success requires exactly one complete root, no trailing payload and a valid
-frame terminator. Even if the scope reads nothing or a visitor stops early,
-validate the whole root, including skipped nesting, keys, pairs, closers and
-dictionary references, without building an intermediate tree. Advance once and
-release the result only on success. **Stage external effects until then:**
-visitors and closures may run before a late error; their effects cannot be
-rolled back. Existing callbacks remain nontransactional.
+Typed decoding handles `u64::MAX` and `i64::MIN`. The legacy callback parser
+can panic with overflow checks on a negative **varint** of magnitude 2⁶³;
+the fixed-width negative marker uses wrapping negation.
 
-## Value mapping
+Keys arrive in wire order. Derived structs normally reject duplicate known
+fields, whereas standard maps and JSON object builders often keep the last.
+Match projection and target rules for tags, aliases, versions and duplicates;
+don't dispatch on the first occurrence alone.
 
-`is_human_readable()` returns `true`.
-
-| AU v1                       | Serde                                                                                                                                                                                                               |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Null, boolean               | Unit or `None`, and `bool`. Non-null options visit `Some`; missing fields follow target defaults.                                                                                                                   |
-| Integer                     | `deserialize_any` uses `u64` for nonnegative and `i64` for negative values. Check signed and unsigned targets including `i128` and `u128` for range and sign, without a float intermediate. No wider wire integers. |
-| Double                      | Native `f64`, including NaN and infinities; no JSON null substitution.                                                                                                                                              |
-| Inline or dictionary string | Strict UTF-8 for keys and text (including `deserialize_any`). Explicit byte visitors receive raw string value bytes, even invalid UTF-8. No separate binary marker.                                                 |
-| Timestamp                   | `Timestamp(u64)` newtype in nanoseconds. `deserialize_any` yields `u64`; the newtype also accepts plain `u64` because buffering (e.g. internally tagged enums) loses marker identity.                               |
-| Array                       | Sequence or exact-length tuple, including integer mantissa/scale pairs.                                                                                                                                             |
-| Object                      | Map or struct with string keys. Honor aliases, renames, defaults and recursive unknown-field skipping.                                                                                                              |
-
-Use conventional Serde enums: externally tagged unit names as strings and
-payload variants as single-entry objects containing a value, array or object.
-Internal, adjacent and untagged forms follow Serde's derive rules and may
-buffer. Unknown variants follow the target's policy.
-
-Deliver duplicate keys in wire order. Derived structs normally reject repeated
-known fields; standard maps keep the last value. Projections must match the full
-target's discriminator and version semantics, including aliases and duplicate
-handling. Never select on the first occurrence alone.
+Externally tagged enums use strings for unit variants and single-entry objects
+for payloads. Internal, adjacent and untagged forms follow Serde derive rules.
+An internally tagged derive can buffer the payload even when the tag comes first.
 
 ## Failure and limits
 
-`au::error::DecodeError` exposes `kind()` (`au::error::DecodeErrorKind`),
-`position()` and `message()`. Pending-byte limits point to the record start.
-Report the first error encountered, without rescanning for a higher-priority
-cause: **format** (malformed AU or invalid reference), **data** (type, range,
-UTF-8 or visitor rejection), **limit** (pending bytes or nesting), or
-**unsupported** (unmapped Serde request). Use zero-based absolute stream byte
-offsets: offending byte or first missing byte for format errors, opening marker
-for excessive nesting, current cursor for visitor errors without a finer
-location.
+`au::error::DecodeError` reports the first failure via `kind()`, `message()`
+and `position()` (zero-based absolute decompressed byte offset):
 
-Every typed decode error, even a type mismatch on valid AU, is terminal. Latch
-the first error, publish nothing and leave the position at the failed record's
-start. Subsequent typed calls report it; callback calls and `finish()` surface
-it through their existing parse-error paths. Reader I/O errors remain distinct
-and do not latch as decode failures. `finish()` alone detecting an incomplete
-tail remains a non-latching EOF check.
+- `Format`: malformed AU or bad reference; offending or first missing byte.
+- `Data`: type, range, UTF-8 or visitor rejection; current cursor if no finer location.
+- `Limit`: record start for pending bytes, opening marker for excessive nesting.
+- `Unsupported` is reserved.
 
-Serde decoding and skipping share a limit of 256 simultaneously open arrays
-and objects. The 257th opening marker produces a limit error. Recursive Serde
-visitors can use more stack than callbacks, whose limit remains 2,048. Actual
-stack requirements depend on the target type and build profile.
+Even a type mismatch or a suppressed scoped decode error is terminal. The
+cursor stays at the failed record start. Later typed steps repeat the error;
+callbacks and `finish()` surface it as a parse error. Tokio distinguishes
+`AsyncError::Decode` from `AsyncError::Io`; refill I/O errors do not latch.
 
-Existing numeric edge cases (including
-`i64::MIN` magnitude handling) require separate review before claiming coverage.
+Each complete record must fit `max_pending`. This bounds pending input, not
+dictionary storage, target allocations or Serde buffering. Repeated references
+can expand into many owned strings. Typed decoding and skipping allow 256 open
+arrays/objects (callbacks: 2,048); recursive visitors also need sufficient stack.
+
+## Decoder benchmarks
+
+Run `cargo bench --locked --features serde,tokio --bench au_bench -- typed` for
+the [typed cases](benches/strings/typed.rs) added in `cc60865`. Timings report
+the median of three run medians using the decoder from `6b5672e` with both
+features enabled. These are in-memory decoder measurements, not application
+speedups. Separate allocation counts include decoder setup and refill growth;
+requested bytes count full reallocations, not peak memory.
+
+| Input and path | µs | Allocation calls | Requested bytes |
+| --- | ---: | ---: | ---: |
+| 512 single-item batches, callbacks → JSON → owned | 462 | 6,169 | 2,277,494 |
+| Same batches, direct owned | 185 | 1,558 | 1,777,534 |
+| 4,096 nested items, late tag, direct full | 658 | 8,215 | 2,232,402 |
+| Same, inspect then full | 814 | 8,216 | 2,232,410 |
+| Same, projection only | 139 | 12 | 1,769,564 |
+| Same, validated skip | 137 | 11 | 1,769,556 |
+
+Doubling the nested input added one refill reallocation for projection and
+skip. Internally tagged decoding took about 1,415 µs and 12,312 calls with the
+tag first or last. Separately, the [counting callback control](benches/streaming/mod.rs)
+(`streaming/small/feed/4096`, 8,192 elements) measured 866 µs at the Tokio-only
+pin `b6af7bb` and 754 µs at `6b5672e` with both features. It does not construct
+the typed output.

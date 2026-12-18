@@ -130,6 +130,28 @@ impl<R: AsyncRead + Unpin> AsyncReader<R> {
 #[cfg(feature = "serde")]
 impl<R: AsyncRead + Unpin> AsyncReader<R> {
     /// Like [`StreamDecoder::next_deserialized`], refilling until a record or temporary EOF.
+    /// As with [`Self::next_scoped`], dropping a pending future keeps partial input.
+    ///
+    /// With `serde` and `tokio`, both methods can share a reader. Here the first
+    /// value is owned and the second is borrowed only during inspection. The
+    /// example uses Tokio's `rt` feature to run the future.
+    ///
+    /// ```
+    /// use au::streaming::{Step, tokio::AsyncReader};
+    ///
+    /// tokio::runtime::Builder::new_current_thread().build()?.block_on(async {
+    ///     let input = b"C\x61\x0f\nV\x04\0\0\0\x03\x61\x0f\nV\x0d\0\0\0\x04\x21x\x0f\n";
+    ///     let mut reader = AsyncReader::new(&input[..], 4, 1024)?;
+    ///     assert_eq!(reader.next_deserialized::<u8>().await?, Step::DictionaryClear);
+    ///     assert_eq!(reader.next_deserialized::<u8>().await?, Step::Value(1));
+    ///     let step = reader.next_scoped(|v| Ok(v.deserialize::<&str>()? == "x")).await?;
+    ///     assert_eq!(step, Step::Value(true));
+    ///     assert_eq!(reader.next_deserialized::<u8>().await?, Step::NeedMore);
+    ///     reader.finish()?; // known final EOF, not a pause in a live stream
+    ///     Ok::<(), Box<dyn std::error::Error>>(())
+    /// })?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub async fn next_deserialized<T: serde::de::DeserializeOwned>(
         &mut self,
     ) -> Result<Step<T>, AsyncError> {
@@ -139,6 +161,7 @@ impl<R: AsyncRead + Unpin> AsyncReader<R> {
     /// Like [`StreamDecoder::next_scoped`], refilling until a record or temporary EOF.
     /// Inspection and publication happen in the same poll. Cancelling a pending
     /// call retains partial input and never invokes `inspect`.
+    /// See [`Self::next_deserialized`] for an example using both methods.
     pub async fn next_scoped<T>(
         &mut self,
         inspect: impl for<'de> FnOnce(&mut Value<'de>) -> Result<T, DecodeError>,
