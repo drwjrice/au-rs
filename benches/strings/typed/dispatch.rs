@@ -1,6 +1,7 @@
 use super::*;
 
 mod checks;
+mod hybrid;
 mod manual;
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -104,12 +105,13 @@ fn fixture(roots: usize, width: usize) -> (Vec<u8>, Vec<Root>) {
 }
 
 fn derived(data: &[u8]) -> Option<Output<Root>> {
-    try_drain(data, |d| d.next_deserialized().ok())
+    try_drain(data, |d| d.next_deserialized::<Root>().ok())
 }
 
 pub(super) fn bench(group: &mut BenchmarkGroup<'_, WallTime>) {
     checks::validate(manual::decode);
     checks::validate(derived);
+    checks::validate(hybrid::decode);
     checks::late_tags();
     // Contrast frequent root dispatch with child dispatch in one large collection.
     for (shape, roots, width) in [("small", 1024, 8), ("large", 1, 8192)] {
@@ -127,6 +129,13 @@ pub(super) fn bench(group: &mut BenchmarkGroup<'_, WallTime>) {
             &data,
             &expected,
             |input| derived(input).unwrap(),
+        );
+        case(
+            group,
+            &format!("dispatch/{shape}/hybrid"),
+            &data,
+            &expected,
+            |input| hybrid::decode(input).unwrap(),
         );
     }
 }

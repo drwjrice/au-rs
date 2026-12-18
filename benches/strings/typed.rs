@@ -42,15 +42,15 @@ fn via_json(data: &[u8]) -> Output<Batch> {
     (batches.collect::<Result<_, _>>().unwrap(), end)
 }
 
-fn try_drain<T>(
+fn try_drain<T: Into<U>, U>(
     mut data: &[u8],
     next: impl Fn(&mut StreamDecoder) -> Option<Step<T>>,
-) -> Option<Output<T>> {
+) -> Option<Output<U>> {
     let mut decoder = StreamDecoder::new(4 << 20).ok()?;
     let mut values = Vec::new();
     loop {
         match next(&mut decoder)? {
-            Step::Value(value) => values.push(value),
+            Step::Value(value) => values.push(value.into()),
             Step::NeedMore => {
                 if decoder.read_from(&mut data, 64 << 10).ok()? == 0 {
                     break;

@@ -87,7 +87,26 @@ pub(super) fn validate(decode: impl Fn(&[u8]) -> Option<Output<Root>>) {
             w.key(key);
             w.null();
         }));
+        reject(root(|w| {
+            w.kv_u64("timestamp", 1);
+            kind(w, "collection");
+            w.key("items");
+            w.start_array().end_array();
+            w.key(key);
+            w.null();
+        }));
     }
+    reject(child(|w| {
+        point(w);
+        w.key("kind");
+        w.null();
+    }));
+    reject(child(|w| {
+        kind(w, "text");
+        w.kv_str("text", "ok");
+        w.key("kind");
+        w.null();
+    }));
     reject(root(|w| {
         note(w);
         w.kv_u64("timestamp", 2);
@@ -137,8 +156,20 @@ pub(super) fn validate(decode: impl Fn(&[u8]) -> Option<Output<Root>>) {
 pub(super) fn late_tags() {
     let check = |data: Vec<u8>, expected: Root| {
         assert!(manual::decode(&data).is_none());
+        assert!(hybrid::decode(&data).is_none());
         assert_eq!(derived(&data), Some((vec![expected], data.len())));
     };
+    check(
+        root(|w| {
+            kind(w, "note");
+            w.kv_u64("timestamp", 1);
+            w.kv_str("text", "ok");
+        }),
+        Root::Note {
+            timestamp: 1,
+            text: "ok".into(),
+        },
+    );
     check(
         root(|w| {
             w.kv_u64("timestamp", 1);
