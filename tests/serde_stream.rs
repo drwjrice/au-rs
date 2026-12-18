@@ -45,7 +45,7 @@ fn scoped_borrows_survive_second_pass_and_advance_once() {
     decoder.finish().unwrap();
 }
 
-fn framed(payload: &[u8]) -> StreamDecoder {
+fn frame_bytes(payload: &[u8]) -> Vec<u8> {
     let mut input = [CLEAR, b"V\x04\0\0\0"].concat();
     let len = payload.len() + 2;
     assert!(len < 16384);
@@ -56,6 +56,11 @@ fn framed(payload: &[u8]) -> StreamDecoder {
     }
     input.extend(payload);
     input.extend(b"\x0f\n");
+    input
+}
+
+fn framed(payload: &[u8]) -> StreamDecoder {
+    let input = frame_bytes(payload);
     let mut decoder = StreamDecoder::new(input.len()).unwrap();
     decoder.feed(&input).unwrap();
     assert_eq!(
@@ -309,4 +314,183 @@ fn callback_framing_failure_is_terminal_for_typed_calls() {
     assert_eq!(typed.message(), callback.message());
     assert_eq!((typed.kind(), typed.position()), (Format, 3));
     assert_eq!(decoder.position(), 0);
+}
+
+#[cfg(feature = "tokio")]
+mod asynchronous {
+    use super::*;
+    use au::streaming::tokio::{AsyncError, AsyncReader};
+    use std::io;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct Short {
+        bytes: std::vec::IntoIter<u8>,
+        pending: bool,
+        eof_at: Option<usize>,
+        fail_at: Option<usize>,
+    }
+
+    impl Short {
+        fn new(input: Vec<u8>) -> Self {
+            Self {
+                bytes: input.into_iter(),
+                pending: false,
+                eof_at: None,
+                fail_at: None,
+            }
+        }
+    }
+
+    impl AsyncRead for Short {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if std::mem::take(&mut self.pending) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.pending = true;
+            let remaining = Some(self.bytes.len());
+            if self.fail_at == remaining {
+                self.fail_at = None;
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            if self.eof_at == remaining {
+                self.eof_at = None;
+            } else if let Some(byte) = self.bytes.next() {
+                buf.put_slice(&[byte]);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn once<F: Future>(future: F) -> Poll<F::Output> {
+        pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn complete<F: Future>(future: F) -> F::Output {
+        let mut future = pin!(future);
+        for _ in 0..128 {
+            if let Poll::Ready(result) = once(future.as_mut()) {
+                return result;
+            }
+        }
+        panic!("short input stalled")
+    }
+
+    #[test]
+    fn cancelling_every_pending_poll_matches_sync_steps_and_positions() {
+        type Pair = (String, String);
+        let input = [HEADER, CLEAR, ADD, PAIR, CLEAR, ADD, PAIR].concat();
+        let mut sync = StreamDecoder::new(input.len()).unwrap();
+        sync.feed(&input).unwrap();
+        let mut reader = AsyncReader::new(Short::new(input), 8, 13).unwrap();
+        let mut inspected = 0;
+        let mut retained = Vec::new();
+
+        while sync.pending() > 0 {
+            let scoped = !retained.is_empty();
+            let start = sync.position();
+            let expected = sync.next_deserialized::<Pair>().unwrap();
+            let before = inspected;
+            for buffered in usize::from(start == 0)..=sync.position() - start {
+                let result = if scoped {
+                    once(reader.next_scoped(|value| {
+                        inspected += 1;
+                        value.deserialize::<Pair>()
+                    }))
+                } else {
+                    once(reader.next_deserialized::<Pair>())
+                };
+
+                if buffered < sync.position() - start {
+                    assert!(result.is_pending());
+                    assert_eq!(reader.decoder().position(), start);
+                    assert_eq!(reader.decoder().pending(), buffered);
+                    assert_eq!(inspected, before);
+                } else {
+                    let Poll::Ready(Ok(step)) = result else {
+                        panic!("unexpected {result:?} at {start}");
+                    };
+                    assert_eq!(step, expected);
+                    assert_eq!(reader.decoder().position(), sync.position());
+                    assert_eq!(
+                        inspected - before,
+                        usize::from(scoped && matches!(step, Step::Value(_)))
+                    );
+                    if let Step::Value(pair) = step {
+                        retained.push(pair);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            retained,
+            [("x".into(), "y".into()), ("x".into(), "y".into())]
+        );
+        reader.finish().unwrap();
+    }
+
+    #[test]
+    fn scoped_skip_and_latched_failure_match_sync() {
+        for payload in [
+            b"\x0d$kind&future'version\x61\x0e".as_slice(),
+            b"\x61",
+            b"\x80",
+        ] {
+            let mut sync = framed(payload);
+            let mut reader = AsyncReader::new(Short::new(frame_bytes(payload)), 8, 64).unwrap();
+
+            let clear = complete(reader.next_scoped(select)).unwrap();
+            let expected = sync.next_scoped(select);
+            let step = complete(reader.next_scoped(select));
+
+            assert_eq!(clear, Step::DictionaryClear);
+            assert_eq!(reader.decoder().position(), sync.position());
+            match expected {
+                Ok(skip) => assert_eq!(step.unwrap(), skip),
+                Err(error) => {
+                    let retry = complete(reader.next_deserialized::<u8>());
+
+                    assert!(matches!(step, Err(AsyncError::Decode(e)) if e == error));
+                    assert!(matches!(retry, Err(AsyncError::Decode(e)) if e == error));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_value_survives_io_error_and_live_eof_before_final_truncation() {
+        let mut source = Short::new([CLEAR, ADD, PAIR, &CLEAR[..2]].concat());
+        source.fail_at = Some(8);
+        source.eof_at = Some(3);
+        let mut reader = AsyncReader::new(source, 8, 32).unwrap();
+
+        let clear = complete(reader.next_deserialized::<()>()).unwrap();
+        let add = complete(reader.next_deserialized::<()>()).unwrap();
+        let failure = complete(reader.next_deserialized::<()>());
+        let live = complete(reader.next_scoped::<()>(|_| unreachable!())).unwrap();
+
+        assert_eq!(clear, Step::DictionaryClear);
+        assert_eq!(add, Step::DictionaryAdd);
+        assert!(
+            matches!(failure, Err(AsyncError::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset)
+        );
+        assert_eq!(live, Step::NeedMore);
+        assert_eq!(reader.decoder().pending(), PAIR.len() - 1);
+        assert!(reader.finish().unwrap_err().is_incomplete());
+
+        let pair = complete(reader.next_scoped(|v| v.deserialize::<(String, String)>())).unwrap();
+        let tail = complete(reader.next_deserialized::<()>()).unwrap();
+
+        assert_eq!(pair, Step::Value(("x".into(), "y".into())));
+        assert_eq!(tail, Step::NeedMore);
+        assert_eq!(reader.decoder().pending(), 2);
+        assert!(reader.finish().unwrap_err().is_incomplete());
+    }
 }

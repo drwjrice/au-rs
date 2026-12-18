@@ -1,6 +1,6 @@
 # AU v1 typed decoding
 
-**Synchronous owned and scoped decoding are available. Async APIs are proposed.** The non-default `serde`
+**Owned and scoped decoding are available synchronously and with Tokio.** The non-default `serde`
 feature enables Serde 1 independently of `tokio`. Derives and JSON comparisons
 are dev-only. Typed decoding reuses the callback readers' framing,
 dictionary and refill logic. A future serializer will use the same AU v1 wire
@@ -61,7 +61,10 @@ let step = decoder.next_scoped(|value| {
 })?;
 ```
 
-The proposed typed `AsyncReader` APIs (`serde` + `tokio`) handle refills:
+With `serde` + `tokio`, `au::streaming::tokio::AsyncReader` handles refills
+until a record or temporary EOF (`Step::NeedMore`). Both methods return
+`Result<Step<T>, AsyncError>` from the same module: `AsyncError::Io` carries
+the refill error and `AsyncError::Decode` carries the latched `DecodeError`.
 
 ```rust
 // Owned
